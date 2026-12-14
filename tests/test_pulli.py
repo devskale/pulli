@@ -21,7 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from pulli import cli  # noqa: E402
 from pulli.discovery import discover, iter_repos, set_rels  # noqa: E402
-from pulli.pull import _classify, _first_meaningful_line, pull  # noqa: E402
+from pulli.pull import _first_meaningful_line, pull  # noqa: E402
+from pulli.state import classify  # noqa: E402
 from pulli.status import collect_status, fetch_all  # noqa: E402
 from pulli.tree import _shorten_url, render, render_flat  # noqa: E402
 
@@ -118,7 +119,7 @@ def actions(root: Path, **kw) -> tuple[dict[str, str], int, str]:
         rc = pull(root, use_color=False, **kw)
     set_rels(tree)
     collect_status(tree)
-    return {n.rel: _classify(n) for n in iter_repos(tree)}, rc, buf.getvalue()
+    return {n.rel: classify(n).value for n in iter_repos(tree)}, rc, buf.getvalue()
 
 
 # ── discovery ────────────────────────────────────────────────────────────
@@ -469,7 +470,6 @@ def test_fetch_timeout_is_not_labeled_unreachable(lab, monkeypatch):
     import socket
     import threading
 
-    import pulli.pull as pull_mod
     from pulli.status import _classify_fetch
 
     # What run_git returns on a subprocess timeout (pulli killed the fetch):
@@ -497,14 +497,8 @@ def test_fetch_timeout_is_not_labeled_unreachable(lab, monkeypatch):
         r = lab.clone("r")
         _git(r, "remote", "set-url", "origin",
              f"http://127.0.0.1:{port}/repo.git")
-        # 1s timeout so the test stays fast; pull() has no timeout param,
-        # so wrap the fetch it calls.
-        real_fetch = pull_mod.fetch_all
-        monkeypatch.setattr(
-            pull_mod, "fetch_all",
-            lambda repos, **kw: real_fetch(repos, timeout=1, **kw),
-        )
-        _, rc, out = actions(lab.root)
+        # 1s timeout so the test stays fast.
+        _, rc, out = actions(lab.root, timeout=1)
         assert rc == 0
         assert "fetch timed out" in out
         assert "unreachable" not in out
@@ -602,14 +596,16 @@ def test_pull_lists_up_to_date_repos(lab):
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         pull(lab.root, use_color=False, dry_run=True)
-    assert "● fresh  up to date" in buf.getvalue()
+    line = [l for l in buf.getvalue().splitlines() if "fresh" in l][0]
+    assert line.startswith("  ● fresh") and line.rstrip().endswith("up to date")
 
 
 def test_up_to_date_repo_gets_a_line(lab):
     lab.clone("r")
     _, _, out = actions(lab.root)
     # every checked repo is named, including quiet ones
-    assert "● r  up to date" in out
+    line = [l for l in out.splitlines() if l.split()[1:2] == ["r"]][0]
+    assert line.startswith("  ● r ") and line.rstrip().endswith("up to date")
     assert "Pulled 0" in out
 
 
@@ -1163,7 +1159,7 @@ def test_update_hint_offline_is_silent(tmp_path, monkeypatch):
 
     monkeypatch.setenv("PULLI_CACHE_DIR", str(tmp_path))
     monkeypatch.setattr(update, "_fetch_latest", lambda: None)
-    assert update.update_hint(sync=True) is None
+    assert update.update_hint() is None
 
 
 def test_update_hint_uses_fresh_cache(tmp_path, monkeypatch):
@@ -1173,7 +1169,7 @@ def test_update_hint_uses_fresh_cache(tmp_path, monkeypatch):
     update._write_cache("9.9.9")
     # fetch would fail — the hint must come from the cache, not the net
     monkeypatch.setattr(update, "_fetch_latest", lambda: None)
-    hint = update.update_hint(sync=True)
+    hint = update.update_hint()
     assert hint is not None and "9.9.9" in hint
 
 
@@ -1245,3 +1241,411 @@ def test_update_reports_when_no_installer_succeeds(tmp_path, monkeypatch, capsys
     assert cli.main(["update"]) == 1
     out = capsys.readouterr()
     assert "no installer succeeded" in out.err
+
+
+# ── three git calls per repo; status independent of user config ─────────
+
+
+def test_status_needs_three_git_calls(lab, monkeypatch):
+    """Branch, upstream, ahead/behind, dirt, remotes and the in-progress
+    markers come from three git processes. There used to be thirteen —
+    seven of them `rev-parse --git-path`, one per marker."""
+    import pulli.status as status
+
+    calls: list[tuple] = []
+    real = status.run_git
+
+    def counting(repo, *args, **kw):
+        calls.append(args)
+        return real(repo, *args, **kw)
+
+    monkeypatch.setattr(status, "run_git", counting)
+    r = lab.clone("r")
+    tree = discover(lab.root)
+    status._collect_one([n for n in iter_repos(tree) if n.path == r][0])
+    assert len(calls) <= 3
+    assert calls[0][0] == "status"       # one atomic answer for the numbers
+
+
+def test_status_takes_no_index_lock():
+    """`git status` refreshes the index when it may — an optional lock. A
+    second session committing in the same repo then fails on index.lock;
+    pulli only reads, so it must not take it."""
+    import pulli.status as status
+
+    status._env_cache = None
+    assert status.git_env()["GIT_OPTIONAL_LOCKS"] == "0"
+
+
+def test_untracked_setting_does_not_decide_pullability(lab):
+    """A user's `status.showUntrackedFiles=no` must not hide untracked
+    files: whether they exist decides if a repo is dirty or pullable."""
+    r = lab.clone("r")
+    _git(r, "config", "status.showUntrackedFiles", "no")
+    (r / "notes.md").write_text("scratch\n")
+    n = statuses(lab.root)["r"]
+    assert n.untracked_only is True
+    assert n.dirty_files == ["notes.md"]
+
+
+def test_pruned_tracking_ref_is_no_upstream(lab):
+    """`branch.main.merge` can outlive the tracking ref (pruned after the
+    remote branch died). Nothing to count against then: no upstream — not a
+    made-up `↓0 ↑0`."""
+    r = lab.clone("r")
+    _git(r, "update-ref", "-d", "refs/remotes/origin/main")
+    n = statuses(lab.root)["r"]
+    assert n.upstream is None
+    assert (n.behind, n.ahead) == (None, None)
+
+
+def test_rename_with_spaces_keeps_the_new_name(lab):
+    r = lab.clone("r")
+    (r / "old name.txt").write_text("x\n")
+    _git(r, "add", "-A")
+    _git(r, "commit", "-qm", "add")
+    _git(r, "mv", "old name.txt", "new name.txt")
+    assert statuses(lab.root)["r"].dirty_files == ["new name.txt"]
+
+
+# ── discovery: nothing silently missed ──────────────────────────────────
+
+
+def all_nodes(root):
+    yield root
+    for c in root.children:
+        yield from all_nodes(c)
+
+
+def test_nested_repo_under_a_plain_dir_inside_repo_is_found(lab):
+    """`outer/tools/inner` — a repo two levels down inside another repo.
+    The walk used to stop at a repo's direct children."""
+    outer = lab.clone("outer")
+    (outer / "tools").mkdir()
+    _git(outer / "tools", "clone", "-q", str(lab.bare), "inner")
+    assert "outer/tools/inner" in statuses(lab.root)
+    # The plain dir on the way is shown because — and only because — it
+    # leads to a repo.
+    tree = discover(lab.root)
+    outer_node = [n for n in iter_repos(tree) if n.name == "outer"][0]
+    assert [c.name for c in outer_node.children] == ["tools"]
+    assert [c.name for c in outer_node.children[0].children] == ["inner"]
+
+
+def test_plain_dirs_inside_a_repo_are_not_shown(lab):
+    """Searching a repo for nested checkouts must not put its own src/
+    layout into the tree."""
+    outer = lab.clone("outer")
+    (outer / "src" / "lib").mkdir(parents=True)
+    tree = discover(lab.root)
+    outer_node = [n for n in iter_repos(tree) if n.name == "outer"][0]
+    assert outer_node.children == []
+
+
+def test_vendored_repo_three_levels_deep_is_found(lab):
+    """`vendor/github.com/owner/repo` — the standard vendored layout. Pruned
+    dirs used to be searched one level deep, which never reached it."""
+    d = lab.root / "vendor" / "github.com" / "owner" / "repo"
+    d.mkdir(parents=True)
+    _git(d, "init", "-q", ".")
+    assert "vendor/github.com/owner/repo" in statuses(lab.root)
+
+
+def test_nested_search_is_bounded(lab):
+    """Three levels of a repo are searched for nested checkouts; crawling
+    every source tree to its bottom is what made deep scans unusable. A
+    repo one level below that bound is reported instead of vanishing."""
+    outer = lab.clone("outer")
+    inside = outer / "a" / "b" / "found"            # three levels down
+    inside.mkdir(parents=True)
+    _git(inside, "init", "-q", ".")
+    edge = outer / "a" / "b" / "c" / "reported"     # one below the bound
+    edge.mkdir(parents=True)
+    _git(edge, "init", "-q", ".")
+    tree = discover(lab.root, max_depth=50)
+    set_rels(tree)
+    names = {n.rel for n in iter_repos(tree)}
+    assert "outer/a/b/found" in names
+    assert "outer/a/b/c/reported" not in names
+    assert "outer/a/b/c/reported" in tree.missed_deep
+
+
+def test_depth_limit_names_what_it_hid(lab, capsys):
+    """A limit that hides a repo must say so: silence reads as 'all
+    checked', which is the worst thing a puller can pretend."""
+    deep = lab.root / "a" / "b" / "c"
+    deep.mkdir(parents=True)
+    _git(deep, "init", "-q", ".")
+    assert discover(lab.root, max_depth=2).missed == ["a/b/c"]
+    assert discover(lab.root, max_depth=3).missed == []
+
+    assert cli.main(["--no-fetch", str(lab.root)]) == 0
+    out = capsys.readouterr().out
+    assert "a/b/c" in out and "--max-depth 3" in out   # named, with the way out
+    assert not any(l.startswith("a/b/c") for l in out.splitlines())  # not listed as checked
+    # lifting the limit lifts the note
+    assert cli.main(["--no-fetch", "--max-depth", "3", str(lab.root)]) == 0
+    assert "deeper than --max-depth" not in capsys.readouterr().out
+
+
+def test_bare_repo_inside_a_repo_is_marked(lab):
+    """A `x.git` inside a checkout is a backup, not a pull target."""
+    outer = lab.clone("outer")
+    _git(outer, "init", "-q", "--bare", "backups/mirror.git")
+    tree = discover(lab.root)
+    set_rels(tree)
+    node = [n for n in all_nodes(tree) if n.name == "mirror.git"][0]
+    assert node.is_bare and node.rel == "outer/backups/mirror.git"
+    assert node.path not in {n.path for n in iter_repos(tree)}
+
+
+def test_rels_stay_relative_through_a_symlinked_root(lab):
+    """`pulli /tmp/x` and `pulli /private/tmp/x` must print the same rows.
+    Display paths used to be made relative to the *resolved* root, so any
+    symlink in the typed path (macOS /tmp, `~/Projects -> …`) turned every
+    row into an absolute path."""
+    lab.clone("r")
+    link = lab.root.parent / "link-to-root"
+    os.symlink(lab.root, link)
+    seen = []
+    for base in (link, lab.root):
+        tree = discover(base.resolve(), link_root=base.absolute())
+        set_rels(tree)
+        seen.append({n.rel for n in iter_repos(tree)})
+    assert seen[0] == seen[1] == {"r", "upstream"}
+
+
+def test_submodule_path_is_nested_under_its_parent(lab):
+    """A submodule's display path is `parent/sm` — it used to be just
+    `sm`, as if it sat next to its parent repo."""
+    inner = lab.root / "inner"
+    inner.mkdir()
+    _git(inner, "init", "-q", ".")
+    (inner / "x").write_text("x\n")
+    _git(inner, "add", "-A")
+    _git(inner, "commit", "-qm", "x")
+    _git(lab.root, "init", "-q", "--bare", "inner.git")
+    _git(inner, "push", "-q", str(lab.root / "inner.git"), "main")
+    _git(lab.root, "clone", "-q", str(lab.bare), "outer")
+    _git(lab.root / "outer", "-c", "protocol.file.allow=always",
+         "submodule", "add", "-q", str(lab.root / "inner.git"), "sm")
+    tree = discover(lab.root)
+    set_rels(tree)
+    assert [n.rel for n in iter_repos(tree) if n.is_submodule] == ["outer/sm"]
+
+
+# ── pull is local: a fast-forward of the tracking ref ───────────────────
+
+
+def test_pull_does_not_need_the_network(lab):
+    """`pull --no-fetch` is really offline: the fast-forward merges the
+    tracking ref that is already local. It used to run `git pull`, which
+    fetched again — and failed on a repo whose objects were all present."""
+    r = lab.clone("r")
+    lab.advance_upstream()
+    _git(r, "fetch", "-q")
+    _git(r, "remote", "set-url", "origin", str(lab.root / "gone.git"))
+    before = lab.head(r)
+    _, rc, out = actions(lab.root, fetch=False)
+    assert rc == 0
+    assert "pull failed" not in out
+    assert lab.head(r) != before
+    assert (r / "b.md").exists()
+
+
+def test_offline_repo_is_not_reported_up_to_date(lab):
+    """A repo whose remote could not be reached must not get a green 'up
+    to date' in the pull report — the tree says offline, so the report
+    says offline."""
+    r = lab.clone("r")
+    _git(r, "remote", "set-url", "origin", str(lab.root / "gone.git"))
+    _, rc, out = actions(lab.root)
+    assert rc == 0
+    line = [l for l in out.splitlines() if l.split()[1:2] == ["r"]][0]
+    assert "offline" in line
+    assert "up to date" not in line
+
+
+# ── one alphabet in every output ────────────────────────────────────────
+
+
+def _four_states(lab) -> None:
+    lab.clone("clean")
+    lab.commit_in(lab.clone("ahead"), "l.md", "local")
+    behind = lab.clone("behind")
+    lab.advance_upstream()
+    _git(behind, "fetch", "-q")
+    diverged = lab.clone("diverged")
+    # The remote moves on after the clone (Lab.advance_upstream works once).
+    (lab.upstream / "c.md").write_text("three\n")
+    _git(lab.upstream, "add", "-A")
+    _git(lab.upstream, "commit", "-qm", "three")
+    lab._push("main")
+    lab.commit_in(diverged, "d.md", "local")  # … and so does the local branch
+    _git(diverged, "fetch", "-q")
+
+
+def test_every_state_has_its_own_glyph(lab):
+    """● nothing to do, ↓ pull, ↑ push, ↕ decide, ◐ look, ✗ fix — the same
+    in the flat list and in the pull report. Clean, ahead and behind used
+    to share ●, and diverged was a bare ◐ with no word."""
+    import contextlib
+    import io
+
+    from pulli.state import view
+
+    _four_states(lab)
+    tree = discover(lab.root)
+    set_rels(tree)
+    collect_status(tree)
+    st = {n.rel: n for n in iter_repos(tree)}
+    glyphs = {name: view(st[name]).glyph for name in ("clean", "ahead", "behind", "diverged")}
+    assert glyphs == {"clean": "●", "ahead": "↑", "behind": "↓", "diverged": "↕"}
+    flat = render_flat(tree, use_color=False)
+    assert "↕" in flat and "diverged" in flat
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        pull(lab.root, use_color=False, dry_run=True, fetch=False)
+    for glyph, name in (("●", "clean"), ("↑", "ahead"), ("↓", "behind"), ("↕", "diverged")):
+        line = [l for l in buf.getvalue().splitlines() if l.split()[1:2] == [name]][0]
+        assert line.split()[0] == glyph
+
+
+def test_state_comes_before_the_remote_in_a_row(lab):
+    """A row is cut at its right end on a narrow terminal, so the remote's
+    name goes last and the state first. It used to be the other way round:
+    in a 120-column pane the ↓↑ and the glyph were gone."""
+    lab.clone("r")
+    tree = discover(lab.root)
+    set_rels(tree)
+    collect_status(tree)
+    row = render_flat(tree, use_color=False).splitlines()[0]
+    assert row.index("●") < row.index("↓") < row.index("main") < row.index("origin")
+
+
+def test_every_state_that_needs_a_human_is_highlighted(lab):
+    """Behind rows are cyan; the states only a human can resolve (commit,
+    merge, finish, fix) are yellow or red. Diverged used to be the quietest
+    row in the list although it needs the most attention."""
+    from pulli.state import line_color
+
+    _four_states(lab)
+    st = statuses(lab.root)
+    assert line_color(st["behind"]) is not None
+    assert line_color(st["diverged"]) is not None
+    assert line_color(st["ahead"]) is None     # pushing is optional
+    assert line_color(st["clean"]) is None
+
+
+# ── CLI: timeouts, workers, default depth, Ctrl-C ───────────────────────
+
+
+def test_cli_passes_timeout_and_workers(lab, monkeypatch):
+    """On a train every unreachable remote waits the full timeout, so it
+    must be a flag — and so must the number of parallel fetches."""
+    lab.clone("r")
+    seen: dict = {}
+    monkeypatch.setattr(cli, "fetch_all", lambda repos, **kw: seen.update(kw) or [])
+    assert cli.main(["--timeout", "3", "--workers", "2", str(lab.root)]) == 0
+    assert (seen["timeout"], seen["workers"]) == (3.0, 2)
+    seen.clear()
+    monkeypatch.setattr(cli, "pull", lambda root, **kw: seen.update(kw) or 0)
+    assert cli.main(["pull", "--timeout", "3", "--workers", "2", str(lab.root)]) == 0
+    assert (seen["timeout"], seen["workers"]) == (3.0, 2)
+
+
+def test_cli_default_depth_is_two(lab, capsys):
+    """A routine run scans two levels; the note says what that hid."""
+    deep = lab.root / "a" / "b" / "c"
+    deep.mkdir(parents=True)
+    _git(deep, "init", "-q", ".")
+    assert cli.main(["--no-fetch", str(lab.root)]) == 0
+    out = capsys.readouterr().out
+    assert "a/b/c" in out                              # named in the note …
+    assert not any(l.startswith("a/b/c") for l in out.splitlines())  # … not listed as checked
+
+
+def test_ctrl_c_exits_cleanly(monkeypatch, capsys):
+    """Ctrl-C ends the run with the conventional 130 and one line — not a
+    traceback out of a thread pool."""
+    def boom(*a, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "discover", boom)
+    assert cli.main(["--no-fetch", "."]) == 130
+    err = capsys.readouterr().err
+    assert "Traceback" not in err
+    assert "interrupted" in err
+
+
+def test_cli_json_has_the_state(lab, capsys):
+    lab.clone("r")
+    (lab.clone("dirty") / "a.md").write_text("edit\n")
+    assert cli.main(["--json", "--no-fetch", str(lab.root)]) == 0
+    recs = {json.loads(l)["path"]: json.loads(l)
+            for l in capsys.readouterr().out.splitlines() if l.strip()}
+    assert recs["r"]["state"] == "current"
+    assert recs["dirty"]["state"] == "dirty"
+
+
+def _screen(raw: str) -> list[str]:
+    """The rows a terminal shows after receiving `raw` — just the control
+    sequences the live renderer emits (cursor up/down, erase line, CR, LF)."""
+    rows, cur, col, i = [""], 0, 0, 0
+    while i < len(raw):
+        c = raw[i]
+        if c == "\x1b" and raw[i + 1:i + 2] == "[":
+            j = i + 2
+            while not raw[j].isalpha():
+                j += 1
+            p, f = raw[i + 2:j], raw[j]
+            if f == "A":
+                cur = max(0, cur - int(p or 1))
+            elif f == "B":
+                cur += int(p or 1)
+            elif f == "K" and p == "2":
+                rows[cur] = rows[cur][:col]
+            i = j + 1
+            continue
+        if c == "\r":
+            col = 0
+        elif c == "\n":
+            cur += 1
+            if cur == len(rows):
+                rows.append("")
+            col = 0
+        else:
+            while cur >= len(rows):
+                rows.append("")
+            rows[cur] = rows[cur][:col] + c
+            col += 1
+        i += 1
+    return [r.rstrip() for r in rows if r.strip()]
+
+
+def test_live_screen_matches_the_plain_output(lab):
+    """The streaming view must end on exactly the rows the plain render
+    prints. The in-place rewrites were counted from the skeleton's length,
+    but the summary placeholder moves the cursor one row further — so
+    every status landed one row below its repo and a stale placeholder
+    stayed at the top."""
+    from pulli.tree import LiveTree, _clip_ansi
+
+    _four_states(lab)
+    tree = discover(lab.root)
+    set_rels(tree)
+    stream = _FakeStream(isatty=True)
+    live = LiveTree(tree, use_color=False, stream=stream, flat=True, summary=True)
+    repos = list(iter_repos(tree))
+    collect_status(tree)
+    for n in reversed(repos):          # statuses arrive in any order
+        live.update(n)
+    live.finish(cli._summary(repos, use_color=False))
+
+    shown = _screen(stream.text)
+    expected = [_clip_ansi(l, live._width)
+                for l in render_flat(tree, use_color=False).splitlines()]
+    expected.append(_clip_ansi(cli._summary(repos, use_color=False), live._width))
+    assert shown == expected
+    assert not any(r.endswith("…") for r in shown)

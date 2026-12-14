@@ -1,20 +1,19 @@
 """Collect git status for each discovered repo.
 
-For each repo we run a small set of git commands to get:
-  - branch (current ref name)
-  - ahead/behind vs upstream
-  - dirty (uncommitted changes)
-  - remote url (for display)
+Three git processes per repo, each answering one question:
 
-We avoid `git status -sb` parsing quirks by using porcelain + rev-list.
+  1. `git status --porcelain=v2 --branch` — branch, upstream, ahead/behind
+     and every dirty path, from **one** atomic answer,
+  2. `git remote -v` — every remote's url (display, fork marker),
+  3. `git rev-parse --absolute-git-dir` — where the in-progress markers
+     (MERGE_HEAD, rebase-*, …) live; they are then checked with `exists()`.
 
 The single most important correctness rule in this module: **behind/ahead
-must come from one rev-list invocation.** A previous version ran
-`rev-list @{u}...HEAD` and then `rev-list HEAD..@{u}` as two separate git
-calls. If the remote moved in between (or a fetch interleaved), the two
-halves describe different worlds and the result is a bogus ahead/behind
-pair. `rev-list --left-right --count A...B` answers both sides
-atomically in one process, so that is the only form we use.
+must come from one process.** An earlier version ran two `rev-list` calls
+(back, then ahead); if the remote moved in between, the two halves described
+different worlds. `--porcelain=v2 --branch` prints `# branch.ab +A -B` next
+to the dirt it reports, so the numbers, the branch and the dirty files always
+describe the same moment.
 """
 from __future__ import annotations
 
@@ -22,9 +21,7 @@ import os
 import subprocess
 import sys
 import threading
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 from pathlib import Path
 
 from .discovery import RepoNode, iter_repos
@@ -51,6 +48,18 @@ _OFFLINE_FETCH_CODES = frozenset({
     111,  # connection refused
 })
 
+#: In-progress operations, in the order git's own status checks them. Each
+#: is a file or directory directly inside the git dir.
+_OPERATIONS: tuple[tuple[str, str], ...] = (
+    ("MERGE_HEAD", "merge in progress"),
+    ("rebase-merge", "rebase in progress"),
+    ("rebase-apply", "rebase in progress"),
+    ("rebase-merge-interactive", "rebase in progress"),
+    ("BISECT_LOG", "bisect in progress"),
+    ("CHERRY_PICK_HEAD", "cherry-pick in progress"),
+    ("REVERT_HEAD", "revert in progress"),
+)
+
 _env_lock = threading.Lock()
 _env_cache: dict[str, str] | None = None
 
@@ -70,6 +79,11 @@ def git_env() -> dict[str, str]:
             env["GIT_TERMINAL_PROMPT"] = "0"
             env["GIT_ASKPASS"] = env.get("GIT_ASKPASS", "echo")
             env["SSH_ASKPASS"] = env.get("SSH_ASKPASS", "echo")
+            # `git status` refreshes the index when it may — an *optional*
+            # lock. Another session committing in the same repo then hits
+            # "Unable to create index.lock". pulli only reads, so it never
+            # takes that lock; the merge that pulls still takes its real one.
+            env.setdefault("GIT_OPTIONAL_LOCKS", "0")
             # Deliberately NOT setting GIT_SSH_COMMAND: the env var beats a
             # repo's `core.sshCommand` in git's precedence, so forcing one
             # here silently broke every repo that authenticates through it
@@ -82,28 +96,6 @@ def git_env() -> dict[str, str]:
             env.setdefault("LC_ALL", "C")
             _env_cache = env
         return _env_cache
-
-
-@contextmanager
-def _push_env() -> Iterator[None]:
-    """Temporarily apply the sanitized git environment to os.environ.
-
-    Only for strictly sequential code paths. Everywhere else (fetch and
-    status both run in a thread pool) the env is passed per-subprocess:
-    mutating os.environ there would race across threads and leak
-    GIT_TERMINAL_PROMPT into unrelated processes.
-    """
-    wanted = git_env()
-    saved = {k: os.environ.get(k) for k in wanted}
-    os.environ.update(wanted)
-    try:
-        yield
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
 
 
 def run_git(
@@ -137,29 +129,36 @@ def _git_one(repo: Path, *args: str, env: dict[str, str] | None = None) -> str:
     return out if rc == 0 else ""
 
 
-# ── remote urls ──────────────────────────────────────────────────────────
+# ── remotes ──────────────────────────────────────────────────────────────
 
 
-def _remote_url(repo: Path, env: dict[str, str] | None = None) -> str:
-    """URL of the preferred remote, or '' when there is none."""
-    url = _git_one(repo, "remote", "get-url", "origin", env=env)
-    if url:
-        return url
-    # No `origin` (fresh `git init`, a renamed remote, a submodule whose
-    # remote is only recorded in .gitmodules). Fall back to the first
-    # configured remote so the tree is still informative.
-    out = _git_one(repo, "remote", env=env)
-    for name in out.splitlines():
-        name = name.strip()
-        if not name:
+def _remotes(repo: Path, env: dict[str, str] | None = None) -> dict[str, str]:
+    """name -> fetch url of every configured remote, in git's own order.
+
+    One `git remote -v` for all of them. A remote with only a pushurl has
+    no fetch line and is left out, exactly like `remote get-url` fails on
+    it.
+    """
+    remotes: dict[str, str] = {}
+    for line in _git_one(repo, "remote", "-v", env=env).splitlines():
+        name, sep, rest = line.partition("\t")
+        url = rest.strip()
+        if not sep or not name or not url.endswith("(fetch)"):
             continue
-        url = _git_one(repo, "remote", "get-url", name, env=env)
-        if url:
-            return url
-    return ""
+        remotes.setdefault(name, url[: -len("(fetch)")].rstrip())
+    return remotes
 
 
-def _is_fork(repo: Path, env: dict[str, str] | None = None) -> bool:
+def _remote_url(remotes: dict[str, str]) -> str:
+    """URL of the preferred remote, or '' when there is none.
+
+    `origin` when it exists; otherwise the first configured remote, so a
+    fresh `git init` with a differently named remote is still informative.
+    """
+    return remotes.get("origin") or next(iter(remotes.values()), "")
+
+
+def _is_fork(remotes: dict[str, str]) -> bool:
     """True when the repo looks like a fork.
 
     Two signals, either one is enough:
@@ -171,15 +170,13 @@ def _is_fork(repo: Path, env: dict[str, str] | None = None) -> bool:
     Name comparison alone misses forks whose copy was renamed
     (`devskale/handyST` forked from `cjpais/Handy`) — hence signal 1.
     """
-    remotes = _git_one(repo, "remote", env=env).split()
     if len(remotes) < 2:
         return False
     if "upstream" in remotes:
         return True
     owners: set[str] = set()
     names: set[str] = set()
-    for name in remotes:
-        url = _git_one(repo, "remote", "get-url", name, env=env)
+    for url in remotes.values():
         owner, rname = _owner_repo(url)
         if rname:
             owners.add(owner.lower())
@@ -252,11 +249,10 @@ def fetch_all(
     """Fetch every repo so ahead/behind reflects the remote, not the last
     local fetch.
 
-    Fetches run in a bounded thread pool (the default spawns one OS thread
-    per repo, which is a lot for a 50-repo tree) and each one is bounded by
+    Fetches run in a bounded thread pool and each one is bounded by
     `timeout`. Returns the list of repos whose fetch failed; `node.error` is
-    filled in with a short reason, so callers can tell "offline" (harmless)
-    from "broken repo" (worth reporting).
+    left alone, so callers can tell "offline" (harmless) from "broken repo"
+    (worth reporting).
 
     When stderr is a TTY, a spinner animates on stderr with live progress
     ("Fetching remotes… 3/8"), so a multi-second fetch never looks frozen.
@@ -278,9 +274,7 @@ def fetch_all(
         rc, _, err = run_git(node.path, "fetch", "--quiet", "--prune",
                              timeout=timeout, env=env)
         reason = _classify_fetch(rc, err)
-        if reason is None:
-            pass
-        else:
+        if reason is not None:
             if not quiet:
                 print(f"  fetch failed: {node.rel} — {reason}", file=sys.stderr)
             with lock:
@@ -398,7 +392,7 @@ def collect_status(root: RepoNode, workers: int = 8) -> None:
     """Fill in branch/ahead/behind/dirty/upstream/error on every repo below
     `root` (and on `root` itself if it is one).
 
-    Repos are inspected concurrently: the work is a handful of small git
+    Repos are inspected concurrently: the work is a few small git
     calls per repo, so it is entirely I/O- and process-bound, and doing it
     sequentially made a 50-repo tree visibly sluggish. Each repo writes only
     to its own node, so no locking is needed.
@@ -427,97 +421,123 @@ def _short_reason(err: str) -> str:
 
 def _collect_one(node: RepoNode) -> None:
     """Inspect one repo and fill in its status fields."""
-    repo = node.path
-    # _push_env mutates os.environ, which is process-global, so it cannot be
-    # used from the thread pool. Pass the sanitized env explicitly instead.
-    _collect_one_locked(node, repo, env=git_env())
+    # The sanitized git env is passed per subprocess: mutating os.environ
+    # from the thread pool would race across threads.
+    _collect_one_locked(node, node.path, env=git_env())
 
 
 def _collect_one_locked(node: RepoNode, repo: Path, env: dict[str, str]) -> None:
-    rc, _, err = run_git(repo, "rev-parse", "--is-inside-work-tree", env=env)
+    """Inspect one repo: three git calls, then plain `exists()` checks."""
+    # One process answers branch, upstream, ahead/behind and the dirty
+    # paths, so they can never describe different moments. `--untracked-
+    # files=normal` pins the default: a user's `status.showUntrackedFiles`
+    # must not decide whether untracked-only content is reported.
+    rc, out, err = run_git(
+        repo, "status", "--porcelain=v2", "--branch",
+        "--untracked-files=normal", env=env,
+    )
     if rc != 0:
         node.error = _short_reason(err) or "not a git work tree"
         return
 
-    node.url = _remote_url(repo, env)
-    node.is_fork = _is_fork(repo, env)
+    st = _parse_status(out)
 
-    # Branch / ref name. HEAD may be detached.
-    branch = _git_one(repo, "symbolic-ref", "--quiet", "--short", "HEAD", env=env)
-    if not branch:
-        # detached HEAD — show short sha
-        sha = _git_one(repo, "rev-parse", "--short", "HEAD", env=env)
-        node.branch = f"({sha})" if sha else "(detached)"
+    remotes = _remotes(repo, env)
+    node.url = _remote_url(remotes)
+    node.is_fork = _is_fork(remotes)
+
+    # Branch / ref name. A detached HEAD has no name — show the short sha.
+    # (`(unknown)` is a never-committed submodule: HEAD points nowhere.)
+    if st["head"] and not st["head"].startswith("("):
+        node.branch = st["head"]
+    elif st["oid"] and st["oid"] != "(initial)":
+        node.branch = f"({st['oid'][:7]})"
     else:
-        node.branch = branch
+        node.branch = "(detached)"
 
-    # Upstream tracking ref, e.g. origin/main
-    upstream = _git_one(
-        repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", env=env
-    )
-    node.upstream = upstream or None
-
-    # ahead/behind vs upstream — ONE rev-list for both sides, so the two
-    # numbers can never describe different revisions.
-    if upstream:
+    # Upstream tracking ref, e.g. origin/main. It is only *comparable* when
+    # the tracking ref exists locally; one that was pruned away has an
+    # upstream configured but nothing to count against.
+    node.upstream = st["upstream"]
+    node.behind, node.ahead = st["behind"], st["ahead"]
+    if node.upstream and node.behind is None:
         counts = _git_one(repo, "rev-list", "--left-right", "--count",
-                          f"{upstream}...HEAD", env=env)
-        if counts:
-            parts = counts.split()
-            if len(parts) == 2:
-                # `rev-list --left-right --count A...B` prints "<left>\t<right>"
-                # i.e. "behind\tahead" for A=upstream, B=HEAD.
-                try:
-                    node.behind, node.ahead = int(parts[0]), int(parts[1])
-                except ValueError:
-                    pass
+                          f"{node.upstream}...HEAD", env=env)
+        parts = counts.split()
+        if len(parts) == 2:
+            try:
+                # "<behind>\t<ahead>" for A=upstream, B=HEAD.
+                node.behind, node.ahead = int(parts[0]), int(parts[1])
+            except ValueError:
+                pass
+        if node.behind is None:
+            node.upstream = None
 
-    # in-progress merge/rebase/bisect: pulling is at best rude, at worst
-    # corrupting. Surface it as dirty so every consumer skips the repo.
-    state = _git_one(repo, "rev-parse", "--git-path", "MERGE_HEAD", env=env)
-    if state and (repo / state).exists():
-        node.operation = "merge in progress"
-    else:
-        for marker, label in (
-            ("rebase-merge", "rebase in progress"),
-            ("rebase-apply", "rebase in progress"),
-            ("rebase-merge-interactive", "rebase in progress"),
-            ("BISECT_LOG", "bisect in progress"),
-            ("CHERRY_PICK_HEAD", "cherry-pick in progress"),
-            ("REVERT_HEAD", "revert in progress"),
-        ):
-            p = _git_one(repo, "rev-parse", "--git-path", marker, env=env)
-            if p and (repo / p).exists():
+    # Dirty paths: tracked changes first, then untracked — the order git
+    # prints them.
+    node.dirty_files = st["tracked"] + st["untracked"]
+    node.dirty = bool(node.dirty_files)
+    # Untracked-only dirty is safe to fast-forward: git refuses a pull only
+    # when a tracked file would be overwritten.
+    node.untracked_only = node.dirty and not st["tracked"]
+
+    # In-progress merge/rebase/bisect: pulling is at best rude, at worst
+    # corrupting. The markers are files in the git dir — one call finds it.
+    gitdir = _git_one(repo, "rev-parse", "--absolute-git-dir", env=env)
+    if gitdir:
+        for marker, label in _OPERATIONS:
+            if (Path(gitdir) / marker).exists():
                 node.operation = label
                 break
 
-    # dirty? porcelain status; parse the file paths for display.
-    rc, out, _ = run_git(repo, "status", "--porcelain", env=env)
-    if rc == 0:
-        lines = [l for l in out.splitlines() if l.strip()]
-        node.dirty_files = [_porcelain_path(l) for l in lines]
-        node.dirty = bool(node.dirty_files)
-        # Untracked-only dirty is safe to fast-forward: git itself refuses
-        # a pull only when a *tracked* file would be overwritten. A repo
-        # whose changes are all `??` can be pulled without losing work —
-        # and pulli skipping it anyway just leaves it ever further behind.
-        node.untracked_only = node.dirty and all(
-            l.startswith("??") for l in lines
-        )
-    else:
-        node.dirty = None
-        node.dirty_files = []
+
+def _parse_status(out: str) -> dict:
+    """The porcelain-v2 `--branch` output, as a dict.
+
+    Header lines (`# branch.*`) carry the ref state; `1`/`2`/`u` entries are
+    tracked changes (staged, unstaged, unmerged), `?` entries untracked.
+    """
+    st: dict = {"head": None, "oid": None, "upstream": None,
+                "ahead": None, "behind": None, "tracked": [], "untracked": []}
+    for line in out.splitlines():
+        if not line:
+            continue
+        kind = line[0]
+        if kind != "#":
+            if kind in "12u":
+                st["tracked"].append(_entry_path(line))
+            elif kind == "?":
+                st["untracked"].append(_unquote(line[2:]))
+        elif line.startswith("# branch.head "):
+            st["head"] = line[len("# branch.head "):].strip()
+        elif line.startswith("# branch.oid "):
+            st["oid"] = line[len("# branch.oid "):].strip()
+        elif line.startswith("# branch.upstream "):
+            st["upstream"] = line[len("# branch.upstream "):].strip()
+        elif line.startswith("# branch.ab "):
+            # "# branch.ab +<ahead> -<behind>"
+            try:
+                ahead, behind = line.split()[2:4]
+                st["ahead"], st["behind"] = int(ahead), -int(behind)
+            except ValueError:
+                pass
+    return st
 
 
-def _porcelain_path(line: str) -> str:
-    """Path from a `git status --porcelain` line (`XY PATH` or
-    `XY OLD -> NEW`); strips git's quoting and rename source. Works on
-    stripped lines (leading status-column space may already be gone)."""
-    s = line.strip()
-    path = s[2:].lstrip() if len(s) > 2 else s
-    if " -> " in path:
-        path = path.split(" -> ", 1)[1]
-    return _unquote(path.strip())
+def _entry_path(line: str) -> str:
+    """Path from a porcelain-v2 entry line.
+
+        1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
+        2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>\t<origPath>
+        u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>
+
+    A rename reports its *new* name first — what is on disk now.
+    """
+    kind = line[0]
+    path = line.split(" ", 9 if kind == "2" else 8 if kind == "1" else 10)[-1]
+    if kind == "2":
+        path = path.partition("\t")[0]
+    return _unquote(path)
 
 
 def _unquote(s: str) -> str:

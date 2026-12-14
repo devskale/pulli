@@ -12,17 +12,25 @@ relevant one): a repo is classified by the first rule that matches.
     operation    → BUSY          report, skip
     diverged     → DIVERGED      report, skip (ff impossible)
     dirty-tracked→ DIRTY         report, skip (commit or stash first)
-    behind       → PULLABLE      git pull --ff-only
+    behind       → PULLABLE      fast-forward to upstream
                    (untracked-only dirty does not block a pull)
     ahead        → AHEAD         note: push when you like
-    otherwise    → CURRENT       silent
+    otherwise    → CURRENT       listed, nothing to do
 
 Every derived view — glyph, line color, attention filter, report bucket,
 summary count — is a lookup on this enum, so the views can no longer
 disagree with each other or with what pull actually does.
+
+`view()` is the one place a repo becomes a picture. The glyph names the
+kind of action the state asks for, and it is the same in the tree, the flat
+list and the pull report:
+
+    ●  nothing to do          ↓  pull            ↑  push
+    ↕  decide (merge/rebase)  ◐  look            ✗  fix
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
 from enum import Enum
 
 from .discovery import RepoNode
@@ -34,7 +42,7 @@ class RepoState(Enum):
     BUSY = "busy"              # merge/rebase/bisect in progress
     DIVERGED = "diverged"      # ahead *and* behind — ff impossible
     DIRTY = "dirty"            # tracked changes — pull would clobber
-    PULLABLE = "pullable"      # behind only — git pull --ff-only
+    PULLABLE = "pullable"      # behind only — fast-forward to upstream
     AHEAD = "ahead"            # commits not pushed
     CURRENT = "current"        # nothing to do
 
@@ -59,30 +67,68 @@ def classify(node: RepoNode) -> RepoState:
 
 # ── derived views: lookups, not logic ────────────────────────────────────
 
-#: Glyph shown in the tree's state column.
-_GLYPHS: dict[RepoState, tuple[str, str]] = {
-    RepoState.BROKEN: ("✗", RED),
-    RepoState.BUSY: ("◐", YELLOW),
-    RepoState.DIVERGED: ("◐", YELLOW),
-    RepoState.DIRTY: ("◐", YELLOW),
-    RepoState.PULLABLE: ("●", GREEN),
-    RepoState.AHEAD: ("●", GREEN),
-    RepoState.CURRENT: ("●", GREEN),
-}
+
+def _listing(files: list[str]) -> str:
+    """`(a.md, b.txt, +2 more)` — the changed files, at most four."""
+    shown = files[:4]
+    more = len(files) - len(shown)
+    return "(" + ", ".join(shown) + (f", +{more} more" if more > 0 else "") + ")"
 
 
-def glyph(node: RepoNode) -> tuple[str, str]:
-    """(symbol, color) for the state column."""
-    return _GLYPHS[classify(node)]
+@dataclass(frozen=True)
+class View:
+    """How one repo is drawn.
+
+    `glyph` names the action the state asks for; `label` spells it out
+    where the glyph alone does not (diverged, dirty, an operation in
+    progress, offline); `detail` is dim text right after the label (the
+    changed files); `note` is a dim column of its own (untracked files).
+    """
+    glyph: str
+    color: str
+    label: str = ""
+    note: str = ""
+    detail: str = ""
 
 
-#: Whole-line highlight color for actionable rows, None for quiet rows.
-#: Behind (pull me) and dirty-tracked (commit/stash me) are the two
-#: states that ask for action; the eye scans rows before columns.
+def view(node: RepoNode) -> View:
+    """The picture of one repo — identical in every output pulli has."""
+    state = classify(node)
+    untracked = f"untracked {len(node.dirty_files)}" if node.untracked_only else ""
+    # Tracked changes matter wherever they block a human decision (a merge
+    # on top of them needs them handled first).
+    changes = ""
+    if node.dirty and not node.untracked_only:
+        changes = _listing(node.dirty_files)
+    if state is RepoState.BROKEN:
+        return View("✗", RED, node.error or "error")
+    if state is RepoState.BUSY:
+        return View("◐", YELLOW, node.operation or "operation in progress",
+                    detail=changes)
+    if state is RepoState.DIVERGED:
+        return View("↕", YELLOW, "diverged", note=untracked, detail=changes)
+    if state is RepoState.DIRTY:
+        return View("◐", YELLOW, f"dirty {len(node.dirty_files)}",
+                    detail=_listing(node.dirty_files))
+    if state is RepoState.PULLABLE:
+        return View("↓", CYAN, "", note=untracked)
+    if state is RepoState.AHEAD:
+        return View("↑", CYAN, "", note=untracked)
+    if node.fetch_failed:
+        # Nothing to do by the local refs — but they may be stale, and the
+        # green dot of "in sync" would be a claim this run could not check.
+        return View("◐", YELLOW, f"offline — {node.fetch_reason or 'unreachable'}")
+    return View("●", GREEN, "", note=untracked)
+
+
+#: Whole-line highlight for actionable rows, None for quiet rows. Every
+#: state that needs the human gets one: behind (pull me) in cyan, the ones
+#: only a human can resolve (commit, merge, finish, fix) in yellow and red.
+#: A repo that is merely ahead is quiet — pushing is optional.
 _LINE_COLORS: dict[RepoState, str | None] = {
-    RepoState.BROKEN: None,
-    RepoState.BUSY: None,
-    RepoState.DIVERGED: None,
+    RepoState.BROKEN: RED,
+    RepoState.BUSY: YELLOW,
+    RepoState.DIVERGED: YELLOW,
     RepoState.DIRTY: YELLOW,
     RepoState.PULLABLE: CYAN,
     RepoState.AHEAD: None,

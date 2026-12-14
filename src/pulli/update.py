@@ -3,12 +3,11 @@
 Design rules:
 
   - The check is **cached** (default 24h): repeated runs cost nothing.
-  - It **never fails or slows down** the real command: network errors are
-    swallowed, the fetch is bounded by a short timeout, and normal runs
-    only *read* the cache — a stale cache is refreshed by a daemon thread
-    that may not finish before the process exits, which is fine.
-  - `pulli --version` is the one place that checks **synchronously**, so
-    asking for the version always answers "is there an update?" too.
+  - It **never fails or slows down** a real command: only `--version`
+    asks, network errors are swallowed, and the fetch is bounded by a
+    short timeout.
+  - `pulli --version` is the one place that checks, so asking for the
+    version always answers "is there an update?" too.
   - Zero dependencies: stdlib urllib against the PyPI JSON API.
 """
 from __future__ import annotations
@@ -16,7 +15,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-import threading
 import time
 import urllib.request
 from pathlib import Path
@@ -120,21 +118,15 @@ def _cached_latest() -> str | None:
     return None
 
 
-def update_hint(sync: bool = False) -> str | None:
+def update_hint() -> str | None:
     """One-line "an update exists" hint, or None.
 
-    `sync=True` (used by --version) fetches when the cache is stale; a
-    normal run only reads the cache and refreshes it in a daemon thread
-    so the command's own timing never depends on PyPI.
+    `pulli --version` is the only caller: it reads the day-old cache and
+    refreshes it when stale (bounded by FETCH_TIMEOUT). No other command
+    ever asks PyPI, and offline is simply None.
     """
     latest = _cached_latest()
     if latest is None:
-        if not sync:
-            # Fire-and-forget refresh; next run (today's later runs, or
-            # tomorrow's --version) sees the fresh value.
-            t = threading.Thread(target=_refresh, daemon=True)
-            t.start()
-            return None
         latest = _refresh()
     if _is_newer(latest):
         return f"pulli {latest} is available — update: uv tool upgrade pulli"

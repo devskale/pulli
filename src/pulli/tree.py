@@ -1,39 +1,39 @@
 """Render the repo tree to the terminal.
 
-Layout:
+Layout (flat list — the default):
+
+  clones/ghostty      ●   ↓141  ↑0   main  ghostty-org/ghostty
+  kontext.one         ◐   ↑3         dirty 19 (README.md, …)  main  devskale/kontext.one
+  www/chopdok         ↓   ↓5    ↑0   main  devskale/chopdok
+
+and the tree (`--tree`):
 
   ~/code
   ├── clones/
-  │   ├── herdr  ogulcancelik/herdr  master  ↓0 ↑0  ●
-  │   ├── pi     earendil-works/pi   main    ↓5 ↑0  ◐ dirty 2
-  │   └── ghostty  ghostty-org/ghostty  main  ↓0 ↑0  ●
-  ├── kontext.one/  devskale/kontext.one  main  ↓0 ↑3  ●
-  │   ├── klark0
-  │   └── python-utils
-  ...
+  │   ├── herdr    ●   ↓0  ↑0   master  ogulcancelik/herdr
+  │   └── gogcli   ◐   ↓0  ↑0   dirty 5  main  openclaw/gogcli
+  └── handoffs -> code/skaleshare/handoffs (alias)
 
 Conventions:
-  - Plain (non-repo) directories are shown with a trailing `/` and no status.
-  - Repos get a status line: remote, branch, ahead/behind, state glyph.
-    Clean is the unmarked default (just the green dot); deviations
-    (dirty, offline, operation) are spelled out.
+  - A repo row is `glyph, ↓behind ↑ahead, label, branch, remote`: the state
+    comes first and the remote's name last, so a terminal too narrow for
+    the row loses the least important end of it — not the state.
+  - The glyph is `state.view()`: ● nothing to do, ↓ pull, ↑ push,
+    ↕ decide, ◐ look, ✗ fix. Where the glyph alone is not enough the label
+    spells it out (dirty N, merge in progress, offline — …).
   - A repo with no upstream (fresh init, detached HEAD, no remote) shows
     `·  ·` instead of a misleading `↓0 ↑0`.
-  - A repo whose fetch failed shows `offline (stale)` — the numbers may be
-    out of date and we say so instead of implying freshness.
-  - Repos with an operation in progress (merge/rebase/bisect) are marked
-    and treated as unsafe to touch.
+  - The path is the row's anchor and is never dimmed; the remote's name is.
+  - Rows that need the human are highlighted as a whole line
+    (`state.line_color`).
   - Symlinks are suffixed with ` -> target` and a `(symlink)` marker.
     A link whose target is also reachable under its real name is shown as
     an alias, and never as a second pull target.
-  - Submodules are suffixed with `(submodule)`.
-  - Bare repos (`x.git/`) are shown but marked: no working tree, no pull.
-  - Errors are shown in red.
+  - Submodules are suffixed with `(submodule)`; bare repos (`x.git/`) are
+    shown but marked: no working tree, no pull.
 
 Every value here comes from `RepoNode` fields filled in by `status.py`;
-this module never shells out to git. That keeps the walk fast (git runs
-once per repo during status collection, not again during rendering) and
-keeps the credential scrubbing in exactly one place.
+this module never shells out to git.
 """
 from __future__ import annotations
 
@@ -41,22 +41,23 @@ import shutil
 import sys
 import threading
 
-from .discovery import RepoNode, iter_repos
+from .discovery import RepoNode, _INNER_SEARCH_DEPTH, iter_repos
+from .state import line_color, view
 from .style import (
     BOLD,
     CYAN,
     DIM,
-    GREEN,
     MAGENTA,
-    RED,
-    RESET,
     YELLOW,
     Colorizer,
     highlight_line,
+    pad,
     visible_width,
 )
 
 _BARE_NOTE = "(bare repo — nothing to pull)"
+#: Visible width of the flat list's `↓behind ↑ahead` cell.
+_AB_WIDTH = 8
 
 
 def _visible_width(s: str) -> int:
@@ -103,8 +104,10 @@ def _clip_ansi(s: str, width: int) -> str:
             out.append(c)
             vis += 1
             i += 1
-    if truncated:
-        out.append(RESET)
+    # Only a colored line needs the reset; plain (no-color) output must
+    # stay free of escape codes even where it was clipped.
+    if truncated and "\x1b[" in s:
+        out.append("\x1b[0m")
     return "".join(out)
 
 
@@ -143,21 +146,13 @@ def _shorten_url(url: str) -> str:
     return url
 
 
-def _status_glyph(node: RepoNode) -> tuple[str, str]:
-    """(symbol, color) for the state column."""
-    from .state import glyph
-    return glyph(node)
-
-
-def _ahead_behind(node: RepoNode, C=lambda s, *c: s) -> str:
+def _ahead_behind(node: RepoNode, C) -> str:
     """↓behind ↑ahead, or a clear placeholder when there is no upstream.
 
     Showing `↓0 ↑0` for a repo with no upstream reads as "in sync with
     something", which is a lie — there is nothing to be in sync with.
-    A repo that is behind is the one actionable state in this list — that
-    is what `pulli pull` acts on — so the count is highlighted (cyan,
-    bold) instead of sitting in the same grey as `↑0`. Up to date stays
-    quiet: no news takes no color.
+    A count that is not zero is the one actionable number here, so it is
+    highlighted (cyan, bold); zero stays quiet.
     """
     if not node.upstream:
         return "·  ·"
@@ -167,64 +162,50 @@ def _ahead_behind(node: RepoNode, C=lambda s, *c: s) -> str:
     return f"{b} {a}"
 
 
-def _highlight_line(line: str, color: str = CYAN) -> str:
-    return highlight_line(line, color)
+def _parts(node: RepoNode, C) -> list[str]:
+    """The status columns of a repo row, most important first:
 
-
-def _line_color(node: RepoNode) -> str | None:
-    """Whole-line highlight color for a repo, or None."""
-    from .state import line_color
-    return line_color(node)
-
-
-def _repo_tail_parts(node: RepoNode, C) -> list[str]:
-    """The status columns for a repo node, as a list of aligned-able parts.
-
-    Returns `[url, branch, ahead/behind, state]` so a flat renderer can pad
-    the url column to a fixed width before joining. The tree renderer just
-    joins them with two spaces.
+    `[glyph, ↓↑, label, note, changed files, branch, remote, fork]`.
+    The flat list pads the first two; everything after is ragged, with the
+    remote's name — the least important — at the very end.
     """
+    v = view(node)
     if node.error:
-        return [C(f"✗ {node.error}", RED)]
-
+        return [C(v.glyph, v.color), C(v.label, v.color)]
+    parts = [C(v.glyph, v.color), _ahead_behind(node, C)]
+    if v.label:
+        parts.append(C(v.label, v.color) +
+                     (f" {C(v.detail, DIM)}" if v.detail else ""))
+    if v.note:
+        parts.append(C(v.note, DIM))
+    if node.branch:
+        parts.append(node.branch)
     url = _shorten_url(node.url)
-    parts = [
-        C(url, DIM) if url else "",
-        C(node.branch or "?", BOLD),
-        _ahead_behind(node, C),
-    ]
-    if node.is_fork:
+    if url:
         # A fork pulls from its own copy but usually wants to track the
         # parent — worth a marker so "behind 0" is not read as "caught up
         # with the parent" when it only means "caught up with my fork".
-        parts.append(C("⑂ fork", MAGENTA))
-
-    if node.operation:
-        state = C(f"◐ {node.operation} — skipping", YELLOW)
-    elif node.fetch_failed:
-        # Fetch didn't work, so ↓↑ may be stale. Say so rather than lie.
-        state = C(f"◐ offline — {node.fetch_reason or 'unreachable'}", YELLOW)
-    else:
-        glyph, gcolor = _status_glyph(node)
-        if node.dirty:
-            # Untracked-only is not real dirt: git itself says a submodule
-            # with only untracked content is "not considered dirty", and a
-            # pull can't conflict with an untracked file. So it gets its own
-            # word and a softer color than tracked changes, which can.
-            if node.untracked_only:
-                state = C(f"◐ untracked {len(node.dirty_files)}", DIM)
-            else:
-                state = C(f"◐ dirty {len(node.dirty_files)}", YELLOW)
-        else:
-            state = C(glyph, gcolor)
-
-    parts.append(state)
+        parts.append(C(url, DIM) + (C("  ⑂ fork", MAGENTA) if node.is_fork else ""))
     return parts
 
 
 def _repo_tail(node: RepoNode, C) -> str:
-    """The status column for a repo node: remote, branch, ↓↑, glyph + state."""
-    return "  ".join(p for p in _repo_tail_parts(node, C) if p)
+    """The status columns of a repo row, joined for the tree view."""
+    return "  ".join(_parts(node, C))
+
+
+def _flat_row(node: RepoNode, C, path_width: int) -> str:
+    """One row of the flat list: the path, then the state columns.
+
+    Path and ↓↑ cell are padded, so the glyphs and both arrows line up
+    across rows whatever the counts; what follows is ragged.
+    """
+    parts = _parts(node, C)
+    row = pad(node.rel, path_width) + "  " + parts[0]
+    if len(parts) > 1 and not node.error:
+        row += "  " + pad(parts[1], _AB_WIDTH)
+        parts = parts[1:]
+    return (row + "".join("  " + p for p in parts[1:])).rstrip()
 
 
 def _label(node: RepoNode, C) -> str:
@@ -249,7 +230,7 @@ def _build_lines(
 ) -> tuple[list[str], dict[int, int], dict[int, str]]:
     """Build the tree lines.
 
-    `tail(node)` renders the status column for a repo node (the batch
+    `tail(node)` renders the status columns for a repo node (the batch
     renderer passes `_repo_tail`; the live renderer passes a placeholder).
     Returns `(lines, repo_line, repo_base)`:
       * `lines` — the rendered strings, one per row;
@@ -314,70 +295,56 @@ def _build_lines(
     return lines, repo_line, repo_base
 
 
+def _flat_width(repos) -> int:
+    """Visible width of the widest display path — the flat list's path column."""
+    return max((visible_width(n.rel) for n in repos), default=0)
+
+
 def _build_flat_lines(
     root: RepoNode,
     C,
-    tail,
     repos=None,
     verbose: bool = False,
-) -> tuple[list[str], dict[int, int], dict[int, str]]:
+    skeleton: bool = False,
+) -> tuple[list[str], dict[int, int]]:
     """Build a flat list: one line per repo, no tree structure.
 
-    `tail(node)` renders the status column for a repo node. `repos` overrides
-    the default "all repos sorted by path" — the CLI passes a filtered or
-    attention-sorted list for --behind / --attention. Returns
-    `(lines, repo_line, repo_base)` with the same contract as
-    `_build_lines`, so a live renderer can swap a repo's status in place.
+    `repos` overrides the default "all repos sorted by path" — the CLI
+    passes a filtered or attention-sorted list for --behind / --attention.
+    `skeleton` renders every status as a dim `…` — what the live renderer
+    prints before the first status has arrived. Returns `(lines, repo_line)`.
     """
     lines: list[str] = []
     repo_line: dict[int, int] = {}
-    repo_base: dict[int, str] = {}
     if repos is None:
         repos = sorted(iter_repos(root), key=lambda n: n.rel)
     if not repos:
-        return lines, repo_line, repo_base
-    # Pad every path to the widest one so the status columns line up like a
-    # table instead of starting wherever the previous path happened to end.
-    path_width = max(_visible_width(C(n.rel, DIM)) for n in repos)
-    # Pad the url column too, so branch / ahead-behind / state also align.
-    url_width = max((_visible_width(_shorten_url(n.url)) for n in repos), default=0)
+        return lines, repo_line
+    path_width = _flat_width(repos)
     for n in repos:
-        base = C(n.rel, DIM)
-        padded = base + " " * (path_width - _visible_width(base))
-        # Rebuild the tail with a url column padded to a fixed width. Always
-        # emit the url cell (even when empty) so the branch column lines up
-        # for repos that have no remote too.
-        cols = _repo_tail_parts(n, C)
-        if len(cols) >= 4:
-            cols[0] = cols[0] + " " * (url_width - _visible_width(cols[0]))
-        text = "  ".join(c for c in cols if c)
-        line = padded + "  " + text
-        # Actionable rows get the whole line (see _line_color): behind →
-        # cyan (pull), dirty tracked changes → yellow (commit/stash).
-        # Everything else stays quiet: no news takes no color.
-        color = _line_color(n)
+        if skeleton:
+            lines.append(pad(n.rel, path_width) + "  " + C("…", DIM))
+            repo_line[id(n)] = len(lines) - 1
+            continue
+        # Actionable rows get the whole line (see state.line_color).
+        line = _flat_row(n, C, path_width)
+        color = line_color(n)
         if color:
-            line = _highlight_line(line, color)
+            line = highlight_line(line, color)
         lines.append(line)
         repo_line[id(n)] = len(lines) - 1
-        repo_base[id(n)] = padded
         if verbose:
             # -v: incoming commits, aligned under the status column so they
             # visually belong to their repo row.
             indent = " " * (path_width + 2)
             for c in n.incoming:
                 lines.append(indent + C(c, DIM))
-    return lines, repo_line, repo_base
+    return lines, repo_line
 
 
 def render(root: RepoNode, *, use_color: bool = True, verbose: bool = False) -> str:
     """Render the full tree as a string."""
-
-    def C(s: str, *codes: str) -> str:
-        if not use_color:
-            return s
-        return "".join(codes) + s + RESET
-
+    C = Colorizer(use_color)
     lines, _, _ = _build_lines(root, C, lambda n: _repo_tail(n, C),
                                verbose=verbose)
     return "\n".join(lines)
@@ -389,14 +356,8 @@ def render_flat(root: RepoNode, *, use_color: bool = True, repos=None,
 
     `repos` overrides the default "all repos sorted by path" list.
     """
-
-    def C(s: str, *codes: str) -> str:
-        if not use_color:
-            return s
-        return "".join(codes) + s + RESET
-
-    lines, _, _ = _build_flat_lines(root, C, lambda n: _repo_tail(n, C),
-                                    repos=repos, verbose=verbose)
+    C = Colorizer(use_color)
+    lines, _ = _build_flat_lines(root, C, repos=repos, verbose=verbose)
     return "\n".join(lines)
 
 
@@ -415,29 +376,18 @@ class LiveTree:
     """
 
     def __init__(self, root: RepoNode, *, use_color: bool = True, stream=None,
-                 flat: bool = False) -> None:
+                 flat: bool = False, summary: bool = False) -> None:
         self.stream = stream if stream is not None else sys.stdout
         self.use_color = use_color
+        self._C = Colorizer(use_color)
         self._lock = threading.Lock()
+        self._flat = flat
+        self._root = root
         # Terminal width: every rendered line is clipped to this so nothing
         # wraps. A wrapped line is two rows, which breaks the cursor
         # arithmetic the in-place rewrite relies on.
         self._width = self._terminal_width()
-
-        def C(s: str, *codes: str) -> str:
-            if not use_color:
-                return s
-            return "".join(codes) + s + RESET
-
-        self._C = C
-        self._flat = flat
-        # When flat, pad the url column so branch / ahead-behind / state
-        # align; store the width so update() can match the skeleton.
-        self._url_width = (
-            max((_visible_width(_shorten_url(c.url)) for c in iter_repos(root)), default=0)
-            if flat else 0
-        )
-        builder = _build_flat_lines if flat else _build_lines
+        self._path_width = _flat_width(iter_repos(root)) if flat else 0
 
         if not self._is_tty():
             # Not a real terminal: there is no in-place cursor control, so
@@ -445,21 +395,32 @@ class LiveTree:
             # placeholders) once and leave update() inert. The CLI only uses
             # LiveTree on a TTY, so this path is defensive.
             self._active = False
-            lines, repo_line, repo_base = builder(root, C, lambda n: C("…", DIM))
-            self.lines = [_clip_ansi(line, self._width) for line in lines]
-            self.repo_line = repo_line
-            self.repo_base = repo_base
-            self._bottom = len(self.lines)
-            self._print_skeleton()
-            return
-
-        self._active = True
-        lines, repo_line, repo_base = builder(root, C, lambda n: C("…", DIM))
+        else:
+            self._active = True
+        self._summary = bool(summary and self._active)
+        lines, repo_line, repo_base = self._skeleton()
         self.lines = [_clip_ansi(line, self._width) for line in lines]
         self.repo_line = repo_line
-        self.repo_base = repo_base
-        self._bottom = len(self.lines)
+        self._base = repo_base
         self._print_skeleton()
+        # Every line ended in a newline, so the cursor now sits one row
+        # below the skeleton — that row, not `len(lines)`, is what the
+        # up-counts are measured from.
+        self._cursor = len(self.lines)
+        if self._summary:
+            # The summary prints its own placeholder right away ("N repos…")
+            # and is rewritten in place as statuses land — the eye has the
+            # answer's shape from the first frame on.
+            n = sum(1 for _ in iter_repos(root))
+            self.stream.write(self._C(f"{n} repos…", DIM) + "\n")
+            self.stream.flush()
+            self._cursor += 1
+
+    def _skeleton(self):
+        if self._flat:
+            lines, repo_line = _build_flat_lines(self._root, self._C, skeleton=True)
+            return lines, repo_line, {}
+        return _build_lines(self._root, self._C, lambda n: self._C("…", DIM))
 
     def _is_tty(self) -> bool:
         try:
@@ -479,30 +440,40 @@ class LiveTree:
             self.stream.write(line + "\n")
         self.stream.flush()
 
+    def _row(self, node: RepoNode) -> str:
+        if self._flat:
+            text = _flat_row(node, self._C, self._path_width)
+            # Same highlight rule as _build_flat_lines (see state.line_color).
+            color = line_color(node)
+            if color:
+                text = highlight_line(text, color)
+            return text
+        return self._base[id(node)] + "  " + _repo_tail(node, self._C)
+
     def update(self, node: RepoNode) -> None:
         """Swap a repo's `…` placeholder for its real status, in place."""
         if not self._active:
             return
-        nid = id(node)
-        i = self.repo_line.get(nid)
+        i = self.repo_line.get(id(node))
         if i is None:
             return
-        cols = _repo_tail_parts(node, self._C)
-        if self._flat and len(cols) >= 4:
-            cols[0] = cols[0] + " " * (self._url_width - _visible_width(cols[0]))
-        text = self.repo_base[nid] + "  " + "  ".join(c for c in cols if c)
-        # Same highlight rule as _build_flat_lines (see _line_color).
-        if self._flat:
-            color = _line_color(node)
-            if color:
-                text = _highlight_line(text, color)
-        text = _clip_ansi(text, self._width)
+        text = _clip_ansi(self._row(node), self._width)
         with self._lock:
             self._rewrite(i, text)
 
+    def finish(self, summary: str) -> None:
+        """Replace the summary placeholder with the real line."""
+        if not self._summary:
+            return
+        with self._lock:
+            # The cursor is on the empty row below the placeholder.
+            self.stream.write("\x1b[1A\r\x1b[2K"
+                             + _clip_ansi(summary, self._width) + "\n")
+            self.stream.flush()
+
     def _rewrite(self, i: int, text: str) -> None:
-        """Rewrite line `i` in place, then restore the cursor to the bottom."""
-        up = self._bottom - i
+        """Rewrite line `i` in place, then restore the cursor."""
+        up = self._cursor - i
         if up > 0:
             self.stream.write(f"\x1b[{up}A")
         self.stream.write("\r\x1b[2K" + text)
@@ -510,3 +481,27 @@ class LiveTree:
             self.stream.write(f"\x1b[{up}B")
         self.stream.write("\r")
         self.stream.flush()
+
+
+def scan_notes(tree: RepoNode, C, max_depth: int) -> list[str]:
+    """What a depth-limited walk did not look at, as report lines.
+
+    A limit that hides a repo silently is the worst miss a puller can make:
+    the user believes everything was checked. So the repos spotted right
+    below the limit are named, with the flag that lifts the limit.
+    """
+    notes: list[str] = []
+    if tree.missed:
+        shown = ", ".join(tree.missed[:8])
+        more = len(tree.missed) - 8
+        notes.append(C(
+            f"note: {len(tree.missed)} repo(s) lie deeper than --max-depth "
+            f"{max_depth} and were not checked — rerun with "
+            f"--max-depth {max_depth + 1}", YELLOW))
+        notes.append(C("      " + shown + (f"  +{more} more" if more > 0 else ""), YELLOW))
+    if tree.missed_deep:
+        notes.append(C(
+            f"note: {len(tree.missed_deep)} repo(s) are nested deeper than "
+            f"pulli searches inside a repo ({_INNER_SEARCH_DEPTH} levels): "
+            + ", ".join(tree.missed_deep), YELLOW))
+    return notes

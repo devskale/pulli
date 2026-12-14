@@ -2,7 +2,7 @@
 
 Two commands:
 
-    pulli [tree] [root] [options]   status tree (default)
+    pulli [tree] [root] [options]   status list (default)
     pulli pull [root] [options]     fast-forward the repos that are behind
 
 Invocation is forgiving by design: `pulli ~/code`, `pulli --no-fetch ~/code`
@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import shutil
 import subprocess
 import sys
@@ -23,11 +22,29 @@ from . import __version__
 from .update import update_hint
 from .discovery import discover, iter_repos, set_rels
 from .pull import pull
+from .state import classify, needs_attention
 from .status import collect_incoming, collect_status, fetch_all, fetch_and_status
-from .tree import LiveTree, render, render_flat
-from .style import BOLD, RESET
+from .tree import LiveTree, render, render_flat, scan_notes, _shorten_url
+from .style import BOLD, RESET, Colorizer, should_color
 
 SUBCOMMANDS = ("tree", "pull", "update")
+
+#: How many directory levels `pulli` walks by default. Deep scans are
+#: opt-in (`--max-depth`); whatever the limit hides is reported, never
+#: silently skipped. The library default (`discovery.DEFAULT_MAX_DEPTH`)
+#: is deeper — this one is about a routine run over a big tree.
+DEFAULT_MAX_DEPTH = 2
+
+#: A fetch that has not finished by then is abandoned and reported as
+#: "fetch timed out" (the remote may be fine, just slow). On a train every
+#: remote waits this long, so a lower `--timeout` is the fast way out.
+DEFAULT_TIMEOUT = 10.0
+
+#: Fetches run this many at a time. More is not always faster: an ssh
+#: server starts refusing connections beyond roughly ten simultaneous
+#: handshakes, which would show up as "unreachable" on healthy remotes.
+DEFAULT_WORKERS = 8
+
 
 class _VersionAction(argparse.Action):
     """Print the version, plus an update hint when one exists.
@@ -42,7 +59,7 @@ class _VersionAction(argparse.Action):
 
     def __call__(self, parser, namespace, values, option_string=None):
         print(f"pulli {__version__}")
-        hint = update_hint(sync=True)
+        hint = update_hint()
         if hint:
             print(hint, file=sys.stderr)
         parser.exit()
@@ -108,9 +125,22 @@ def build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help="Machine-readable output (one JSON object per line).",
         )
+        sp.add_argument(
+            "--timeout",
+            type=float,
+            default=DEFAULT_TIMEOUT,
+            help=f"Seconds a fetch may take before it is abandoned "
+                 f"(default: {DEFAULT_TIMEOUT:g}).",
+        )
+        sp.add_argument(
+            "--workers",
+            type=int,
+            default=DEFAULT_WORKERS,
+            help=f"Fetches run this many at a time (default: {DEFAULT_WORKERS}).",
+        )
 
-    # `pulli tree` — the status tree (default when no command given).
-    tree_p = sub.add_parser("tree", help="Show the repo status tree (default).")
+    # `pulli tree` — the status list (default when no command given).
+    tree_p = sub.add_parser("tree", help="Show the repo status list (default).")
     add_common(tree_p)
     tree_p.add_argument(
         "--no-symlinks",
@@ -125,13 +155,14 @@ def build_parser() -> argparse.ArgumentParser:
     tree_p.add_argument(
         "--max-depth",
         type=int,
-        default=2,
-        help="Maximum recursion depth (default: 2).",
+        default=DEFAULT_MAX_DEPTH,
+        help=f"Maximum recursion depth (default: {DEFAULT_MAX_DEPTH}). "
+             "Repos the limit hides are reported.",
     )
     tree_p.add_argument(
         "--tree",
         action="store_true",
-        help="Show the full directory tree instead of a flat repo list.",
+        help="Show the full directory tree instead of the flat repo list.",
     )
     tree_p.add_argument(
         "--behind",
@@ -171,7 +202,7 @@ def build_parser() -> argparse.ArgumentParser:
     pull_p.add_argument(
         "--no-fetch",
         action="store_true",
-        help="Use local refs only (no fetch) — faster, may be stale.",
+        help="Use local refs only — no network at all; may be stale.",
     )
     pull_p.add_argument(
         "--no-symlinks",
@@ -181,8 +212,8 @@ def build_parser() -> argparse.ArgumentParser:
     pull_p.add_argument(
         "--max-depth",
         type=int,
-        default=2,
-        help="Maximum recursion depth (default: 2).",
+        default=DEFAULT_MAX_DEPTH,
+        help=f"Maximum recursion depth (default: {DEFAULT_MAX_DEPTH}).",
     )
 
     # `pulli update` — self-update.
@@ -223,11 +254,17 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(
         _inject_tree(list(sys.argv[1:] if argv is None else argv))
     )
-    if args.command == "pull":
-        return _run_pull(args)
-    if args.command == "update":
-        return _run_update(args)
-    return _run_tree(args)
+    try:
+        if args.command == "pull":
+            return _run_pull(args)
+        if args.command == "update":
+            return _run_update(args)
+        return _run_tree(args)
+    except KeyboardInterrupt:
+        # Ctrl-C: one line and the conventional exit code (128 + SIGINT) —
+        # not a traceback out of a thread pool.
+        print("\npulli: interrupted", file=sys.stderr)
+        return 130
 
 
 def _run_update(args) -> int:
@@ -274,17 +311,10 @@ def _run_update(args) -> int:
 
 
 def _use_color(args) -> bool:
-    # Explicit --no-color wins; otherwise colour only on a TTY, and never
-    # when --json (a JSON consumer does not want escape codes in strings).
-    if args.no_color or getattr(args, "json", False):
+    # --json is data: a consumer does not want escape codes in strings.
+    if getattr(args, "json", False):
         return False
-    # no-color.org convention: NO_COLOR set to any non-empty value disables
-    # color. TERM=dumb marks a terminal that cannot handle the sequences.
-    if os.environ.get("NO_COLOR"):
-        return False
-    if os.environ.get("TERM") == "dumb":
-        return False
-    return sys.stdout.isatty()
+    return should_color(sys.stdout, override=False if args.no_color else None)
 
 
 def _root_arg(args) -> Path:
@@ -314,21 +344,14 @@ def _check_root(root: Path) -> int | None:
     return None
 
 
-def _needs_attention(node) -> bool:
-    """A repo the user should look at — anything that is not CURRENT."""
-    from .state import needs_attention
-    return needs_attention(node)
-
-
 def _summary(repos, use_color: bool) -> str:
     """One line under the list: the answer to "how are my repos doing?",
     without counting lines by hand. Counts come from the one classifier,
     so the summary can never disagree with the report or the tree."""
-    from .state import classify
-
     counts: dict[str, int] = {}
     for r in repos:
-        counts[classify(r).value] = counts.get(classify(r).value, 0) + 1
+        state = classify(r).value
+        counts[state] = counts.get(state, 0) + 1
     offline = sum(1 for r in repos if r.fetch_failed)
     parts = [f"{len(repos)} repos"]
     for label in ("behind", "diverged", "ahead", "dirty", "broken"):
@@ -345,6 +368,11 @@ def _summary(repos, use_color: bool) -> str:
         hint = f"{text} — pulli pull would update {counts.get('pullable', 0)} of them"
         return BOLD + hint + RESET if use_color else hint
     return text
+
+
+def _scan_notes(tree, args, *, use_color: bool) -> list[str]:
+    """Repos a depth limit hid — said out loud, never silently skipped."""
+    return scan_notes(tree, Colorizer(use_color), args.max_depth)
 
 
 def _run_tree(args) -> int:
@@ -364,17 +392,22 @@ def _run_tree(args) -> int:
 
     set_rels(tree)
     repos = list(iter_repos(tree))
+    use_color = _use_color(args)
+    fetch_kw = {"timeout": args.timeout, "workers": args.workers}
 
     if args.json:
+        # JSON is data; the notes about an incomplete scan are not — they
+        # go to stderr, where they cannot break a parser.
         if not args.no_fetch:
-            fetch_all(repos, quiet=True, use_color=_use_color(args))
-        collect_status(tree)
+            fetch_all(repos, quiet=True, use_color=False, **fetch_kw)
+        collect_status(tree, workers=args.workers)
         if args.verbose:
             collect_incoming(repos)
         _print_json(tree)
+        for note in _scan_notes(tree, args, use_color=False):
+            print(note, file=sys.stderr)
         return 0
 
-    use_color = _use_color(args)
     flat = not args.tree
     # Filters decide on fetched status, so they cannot stream: the skeleton
     # is printed before anything is known. Run the batch path instead.
@@ -386,32 +419,26 @@ def _run_tree(args) -> int:
     verbose = bool(getattr(args, "verbose", False))
     if sys.stdout.isatty() and not filtered and not verbose:
         # Stream: print the skeleton immediately, then fill each repo's
-        # status line in as it becomes ready — no blank-screen wait.
-        live = LiveTree(tree, use_color=use_color, flat=flat)
-        if flat and not args.no_summary:
-            # The summary prints its own skeleton line right away ("N
-            # repos…") and rewrites it in place as statuses land — same
-            # deal as the repo lines, so the eye has the answer's shape from
-            # the first frame on.
-            print(f"{len(repos)} repos…")
+        # status line in as it becomes ready — no blank-screen wait. The
+        # renderer owns the summary placeholder too, because every row it
+        # prints moves the cursor the rewrites are counted from.
+        live = LiveTree(tree, use_color=use_color, flat=flat,
+                        summary=flat and not args.no_summary)
         fetch_and_status(
             repos,
             quiet=True,
             use_color=use_color,
             fetch=not args.no_fetch,
             on_done=live.update,
+            **fetch_kw,
         )
-        if flat and not args.no_summary:
-            # Rewrite the skeleton summary in place: one line up, clear,
-            # print the real one. The tree is done rewriting its lines, so
-            # the cursor is already at the bottom.
-            sys.stdout.write("\r\x1b[2K" + _summary(list(iter_repos(tree)), use_color) + "\n")
+        live.finish(_summary(list(iter_repos(tree)), use_color))
     else:
         # Not a terminal: no in-place cursor control. Do the work, then
-        # print the complete output once (byte-identical to before).
+        # print the complete output once.
         if not args.no_fetch:
-            fetch_all(repos, quiet=True, use_color=use_color)
-        collect_status(tree)
+            fetch_all(repos, quiet=True, use_color=use_color, **fetch_kw)
+        collect_status(tree, workers=args.workers)
         if verbose:
             collect_incoming(repos)
         if flat:
@@ -419,13 +446,13 @@ def _run_tree(args) -> int:
             if args.behind:
                 shown = [r for r in shown if r.behind and not r.ahead]
             elif args.attention:
-                shown = [r for r in shown if _needs_attention(r)]
+                shown = [r for r in shown if needs_attention(r)]
             if args.attention:
                 shown.sort(key=lambda n: (not n.behind, n.rel))
             if not shown:
                 # clig.dev: "It's rare that printing nothing at all is the
-                # best default behavior." Say what was searched and that it
-                # is empty — silence reads as a bug, not as a result.
+                # best default behavior." Say what was searched and that
+                # it is empty — silence reads as a bug, not as a result.
                 what = "behind" if args.behind else "needing attention"
                 print(f"No repos {what} under {args.link_root}")
                 return 0
@@ -436,6 +463,8 @@ def _run_tree(args) -> int:
                 print(_summary(shown, use_color))
         else:
             print(render(tree, use_color=use_color, verbose=verbose))
+    for note in _scan_notes(tree, args, use_color=use_color):
+        print(note)
     return 0
 
 
@@ -461,16 +490,17 @@ def _run_pull(args) -> int:
         max_depth=args.max_depth,
         link_root=getattr(args, "link_root", None),
         verbose=getattr(args, "verbose", False),
+        timeout=args.timeout,
+        workers=args.workers,
     )
 
 
 def _node_dict(n) -> dict:
-    from .tree import _shorten_url
-
     return {
         "path": n.rel,
         "name": n.name,
         "repo": n.is_repo,
+        "state": classify(n).value,
         "bare": n.is_bare,
         "submodule": n.is_submodule,
         "symlink": n.is_symlink or None,
@@ -495,8 +525,6 @@ def _print_json(tree) -> None:
 
 def _pull_json(root: Path, args) -> int:
     """`pulli pull --json`: the same decision the pull makes, as data."""
-    from .pull import _classify
-
     tree = discover(
         root,
         follow_symlinks=not args.no_symlinks,
@@ -506,12 +534,13 @@ def _pull_json(root: Path, args) -> int:
     set_rels(tree)
     repos = list(iter_repos(tree))
     if not args.no_fetch:
-        fetch_all(repos, quiet=True, use_color=_use_color(args))
-    collect_status(tree)
+        fetch_all(repos, quiet=True, use_color=False,
+                  timeout=args.timeout, workers=args.workers)
+    collect_status(tree, workers=args.workers)
 
     counts: dict[str, int] = {}
     for n in sorted(repos, key=lambda x: x.rel):
-        kind = _classify(n)
+        kind = classify(n).value
         counts[kind] = counts.get(kind, 0) + 1
         print(json.dumps({"path": n.rel, "action": kind, **_node_dict(n)}, ensure_ascii=False))
 
@@ -521,6 +550,8 @@ def _pull_json(root: Path, args) -> int:
             ensure_ascii=False,
         )
     )
+    for note in _scan_notes(tree, args, use_color=False):
+        print(note, file=sys.stderr)
     return 1 if counts.get("broken") else 0
 
 

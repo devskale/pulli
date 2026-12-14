@@ -35,6 +35,11 @@ def visible_width(s: str) -> int:
     return len(_ANSI_RE.sub("", s))
 
 
+def pad(s: str, width: int) -> str:
+    """Pad `s` with spaces to `width` *visible* columns (ANSI-aware)."""
+    return s + " " * max(0, width - visible_width(s))
+
+
 def should_color(stream=None, *, override: bool | None = None) -> bool:
     """The one color gate: TTY + no NO_COLOR + not TERM=dumb.
 

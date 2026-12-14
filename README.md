@@ -40,8 +40,8 @@ uv tool install --force .
 ## Usage
 
 ```bash
-pulli                          # status tree of the current dir
-pulli ~/code                   # status tree of ~/code  (= `pulli tree ~/code`)
+pulli                          # status list of the current dir
+pulli ~/code                   # status list of ~/code  (= `pulli tree ~/code`)
 pulli --no-fetch ~/code        # flags may come before or after the path
 pulli pull                     # pull the repos that are behind
 pulli pull --dry-run ~/code    # show what would be pulled, don't pull
@@ -50,10 +50,8 @@ pulli pull --dry-run ~/code    # show what would be pulled, don't pull
 ### `tree` (default)
 
 By default `pulli` prints a **flat list of the repos only** — one line per
-repo, sorted by path — with no directory scaffolding, no `node_modules`/
-`.claude`/`dist` noise. Pass `--tree` to get the full directory tree
-instead (plain dirs, pruned dirs, symlinks, submodules, and the box-drawing
-connectors).
+repo, sorted by path — with no directory scaffolding and no `node_modules`/
+`.claude`/`dist` noise. Pass `--tree` for the full directory tree instead.
 
 | flag | effect |
 | --- | --- |
@@ -63,24 +61,25 @@ connectors).
 | `--no-summary` | omit the one-line summary under the list |
 | `--no-fetch` | don't fetch remotes before showing status |
 | `--no-symlinks` | don't follow symlinks (default: follow, marked) |
-| `--max-depth N` | limit recursion (default: 50) |
+| `--max-depth N` | limit recursion (default: 2). Repos the limit hides are named in a note |
+| `--timeout S` | seconds a fetch may take before it is abandoned (default: 10) |
+| `--workers N` | fetches run this many at a time (default: 8) |
+| `-v`, `--verbose` | list the incoming commits under each behind repo |
 | `--no-color` | disable ANSI colours (also implied off a TTY, by `NO_COLOR`, or `TERM=dumb`) |
 | `--json` | one JSON object per line, for scripts |
 
 `pulli --examples` prints a cheat sheet of common invocations.
 
-The list ends with a one-line summary (`56 repos · 16 behind · 1 diverged …`),
+The list ends with a one-line summary (`63 repos · 17 behind · 3 diverged …`),
 so a scan answers "how are my repos doing?" without counting lines.
 
-Fetches run in parallel by default, so ahead/behind is current, and each is
-bounded by a short timeout — if you're offline (on a train) unreachable
-remotes are reported as `offline` and the tree still renders.
-
-While remotes are being fetched, a spinner animates on stderr with live
-progress (`⠋ Fetching remotes… 3/8`), so a multi-second fetch never looks
-frozen. The spinner only appears on a real terminal; when output is piped
-or captured (`pulli | less`, CI, scripts) it is a no-op and the output stays
-byte-clean. `--no-color` disables the spinner's colouring too.
+Fetches run in parallel, each bounded by `--timeout`. If you are offline (on
+a train) unreachable remotes are reported as `offline` and the list still
+renders — every one of them costs one timeout, so `--timeout 2` is the quick
+way out when nothing is reachable. On a real terminal the list appears
+immediately with a `…` per repo and fills in as statuses arrive; a spinner
+on stderr counts the fetches. Piped or captured output has neither, and
+stays byte-clean. Ctrl-C exits with 130 and one line, not a traceback.
 
 ### `update`
 
@@ -92,20 +91,24 @@ pulli update            # upgrade to the latest PyPI release
 pulli update --check   # show what would be updated, change nothing
 ```
 
-`pulli --version` also reports when a newer release exists. The check hits
-PyPI at most once a day (cached in the platform cache dir), never touches
-the output of normal runs, and is silent when offline.
+`pulli --version` also reports when a newer release exists. Only `--version`
+asks PyPI; the answer is cached for a day, and no other command ever
+checks.
 
 ### `pull`
 
 | flag | effect |
 | --- | --- |
 | `--dry-run` | decide and report, change nothing |
-| `--no-fetch` | use local refs only (faster, may be stale) |
+| `--no-fetch` | use local refs only — no network at all; may be stale |
+| `--timeout S`, `--workers N` | as above |
+| `-v`, `--verbose` | list the new commits under each pulled repo |
 | `--json` | the same decision as data; implies `--dry-run` |
 | `--no-color`, `--no-symlinks`, `--max-depth` | as above |
 
-Fetches every repo first, then fast-forwards the ones that are behind.
+Fetches every repo first, then fast-forwards the ones that are behind — with
+`git merge --ff-only <upstream>` on the tracking ref the fetch just
+updated.
 
 ## What `pull` does and does not touch
 
@@ -114,8 +117,8 @@ corrupt work to make progress.
 
 | repo state | action |
 | --- | --- |
-| behind upstream, clean | `git pull --ff-only` |
-| behind upstream, **untracked files only** | `git pull --ff-only` — untracked files cannot conflict with a fast-forward, so they are kept and the repo is pulled (marked `untracked N` instead of `dirty N`) |
+| behind upstream, clean | fast-forward to upstream |
+| behind upstream, **untracked files only** | fast-forward — untracked files do not block it (marked `untracked N` instead of `dirty N`) |
 | up to date | listed (`● repo  up to date`) — the report is the inventory: every checked repo is named |
 | ahead only | nothing — local commits need a *push*, not a pull |
 | uncommitted changes (tracked) | skipped, with the way out: *commit or stash, then pulli pull again* |
@@ -126,21 +129,28 @@ corrupt work to make progress.
 | broken repo | reported; exit code 1 |
 
 `--ff-only` is the important part: a plain `git pull` can *create* a merge
-commit (and a merge conflict) in a repo you never touched. `--ff-only`
-refuses instead.
+commit (and a merge conflict) in a repo you never touched. pulli merges the
+tracking ref with `--ff-only`, which refuses instead. It also means the pull
+itself is local: `--no-fetch` really is offline, and a repo whose remote is
+unreachable still fast-forwards to the state your last fetch brought.
+
+Untracked files are kept, and a fast-forward cannot overwrite them: git
+refuses when an incoming commit would add a file you have untracked, and
+pulli reports that as a failed pull — nothing is lost either way.
 
 Exit code is `0` when nothing needs you, `1` on a broken repo or a failed
 pull. Being offline is not a failure.
 
 ```
 $ pulli pull --dry-run ~/code
-  ↕ aiuis/pi-gui                ↓4 ↑2   diverged — needs merge or rebase, skipping
-  ◐ www/chopdok                 ↓5      dirty 1 (MERGE-REVIEW.md), skipping pull
-  ↑ throway                     ↑1      ↑1 ahead (not pushed)
-  ◐ klark0                              merge in progress — skipping pull
-  ↓ chopdok                     ↓5      would pull
+  ◐ klark0            ↓0 ↑0  merge in progress  skipping pull — finish it first
+  ↕ aiuis/pi-gui      ↓4 ↑2  diverged  needs merge or rebase — pulli leaves that to you
+  ◐ www/chopdok       ↓5 ↑0  dirty 1 (MERGE-REVIEW.md)  skipping pull — commit or stash, then pulli pull again
+  ↑ throway           ↓0 ↑1  ahead, not pushed
+  ● clones/herdr      ↓0 ↑0  up to date
 
 Dry run — no pulls performed.
+  ↓ chopdok           ↓5 ↑0  would pull
 
 Would pull 1 repo(s).
 ```
@@ -150,72 +160,91 @@ Would pull 1 repo(s).
 ### Flat list (default)
 
 ```
-clones/pi  earendil-works/pi  main  ↓0 ↑0  ●
-clones/gogcli  openclaw/gogcli  main  ↓0 ↑0  ◐ dirty 5
-kontext.one  devskale/kontext.one  main  ↓0 ↑0  ◐ dirty 5
+aiuis/aiui             ◐  ↓0 ↑2    dirty 19 (AGENTS.md, ideas.md, +17 more)  main  devskale/aiui
+clones/caretcms-jw     ↓  ↓11 ↑0   main  devskale/caretcms
+clones/caretcms        ●  ↓0 ↑0    fix/stale-draft-render-guard  devskale/caretcms
+kontext.one            ↕  ↓3 ↑26   diverged  main  devskale/kontext.one
 ```
 
-Each line is `path  remote  branch  ↓behind ↑ahead  state`. Repos are
-sorted by path, so a run is reproducible.
+Each row is `path  glyph  ↓behind ↑ahead  state  branch  remote`, sorted by
+path. The state comes first and the remote's name last: a terminal too
+narrow for a row loses the least important end of it, not the state. The
+path is never dimmed; the remote is. Rows that need you are highlighted as
+a whole line — behind in cyan, the states only a human can resolve in
+yellow or red.
 
 ### Tree (`--tree`)
 
 ```
 ~/code
 ├── clones/
-│   ├── herdr    ogulcancelik/herdr    master  ↓0 ↑0  ●
-│   ├── pi       earendil-works/pi     main    ↓33 ↑0 ●
-│   └── gogcli   openclaw/gogcli       main    ↓0 ↑0  ◐ dirty 5
+│   ├── herdr    ●  ↓0  ↑0   master  ogulcancelik/herdr
+│   ├── pi       ↓  ↓33 ↑0   main    earendil-works/pi
+│   └── gogcli   ◐  ↓0  ↑0   dirty 5  main  openclaw/gogcli
 ├── handoffs -> code/skaleshare/handoffs (alias)
-├── kontext.one  devskale/kontext.one  main    ↓0 ↑0  ◐ dirty 5
-│   ├── klark0     devskale/klark0      dev     ↓0 ↑0  ●
-│   └── python-utils (submodule)                   ↓0 ↑0  ●
+├── kontext.one  ↕  ↓0  ↑3   diverged  main  devskale/kontext.one
+│   ├── klark0     ●  ↓0  ↑0   dev      devskale/klark0
+│   └── python-utils (submodule)  ●  ↓0 ↑0  main
 └── backups/
     └── model-proxy.git/  (bare repo — nothing to pull)
 ```
 
-## What the tree shows
+### The glyphs
 
-```
-~/code
-├── clones/
-│   ├── herdr    ogulcancelik/herdr    master  ↓0 ↑0  ●
-│   ├── pi       earendil-works/pi     main    ↓33 ↑0 ●
-│   └── gogcli   openclaw/gogcli       main    ↓0 ↑0  ◐ dirty 5
-├── handoffs -> code/skaleshare/handoffs (alias)
-├── kontext.one  devskale/kontext.one  main    ↓0 ↑0  ◐ dirty 5
-│   ├── klark0     devskale/klark0      dev     ↓0 ↑0  ●
-│   └── python-utils (submodule)                   ↓0 ↑0  ●
-└── backups/
-    └── model-proxy.git/  (bare repo — nothing to pull)
-```
+One alphabet, the same in the list, the tree and the pull report. The glyph
+names the action a state asks for:
+
+| glyph | meaning |
+| --- | --- |
+| `●` | nothing to do |
+| `↓` | behind — `pulli pull` fast-forwards it |
+| `↑` | ahead — needs a push, not a pull |
+| `↕` | diverged — merge or rebase is your call |
+| `◐` | look: tracked changes, an operation in progress, or a remote that could not be reached |
+| `✗` | broken — git itself failed on this repo |
 
 - **`↓N ↑M`** — commits behind / ahead of upstream; `·  ·` means there is
   no upstream to compare against (a fresh `git init`, a detached HEAD, a
   remote-less clone), which is not the same as "in sync"
-- **`●` clean (default) / `◐` dirty N / `✗` error** — `◐ offline` means the fetch
-  failed, so the numbers may be stale. Untracked-only content renders as
-  `◐ untracked N` (dim), not dirty: git itself does not consider untracked
-  content dirty, and a pull cannot conflict with it
+- a word after the arrows says what there is to do: `dirty 3 (files)`,
+  `diverged`, `merge in progress`, `offline — unreachable`
+- **untracked-only** content is a note, not a state (`untracked N`): it
+  does not make the repo dirty and a pull leaves it alone
+
+## What is found
+
+- **nested repos** — a repo inside another repo, at any depth up to three
+  levels of directories below it (`outer/tools/inner`); the plain dirs on
+  the way are not shown
+- **pruned dirs** (`node_modules`, `vendor`, `.venv`, …) are never expanded
+  into the tree, but are searched for checkouts the same three levels deep
+  (`vendor/github.com/owner/repo`)
+- **submodules** are their own nodes, marked `(submodule)`
 - **symlinks** are followed by default and marked; one whose target is also
   reachable under its real name is shown as an `(alias)` and is never a
   second pull target. `--no-symlinks` skips them
-- **submodules** are their own nodes, marked `(submodule)`
-- **nested repos** (a repo inside another repo) are found and shown
 - **bare repos** (`x.git/`) have no working tree: marked, never pulled
 - **credentials** in remote URLs (tokens, `user:pass@`) are stripped before
   display
 
+`--max-depth` (default 2) bounds all of it for a routine run. A limit that
+hides something is never silent:
+
+```
+note: 22 repo(s) lie deeper than --max-depth 2 and were not checked — rerun with --max-depth 3
+      agents/skills/mattpocock-skills, agents/skills/peep, …
+```
+
 ## Development
 
 ```bash
-uv run --extra dev pytest     # 45 tests, all against real git repos in tmpdirs
+uv run --extra dev pytest
 ```
 
-Tests build actual repositories in every state pulli reasons about
-(behind, ahead, diverged, dirty, detached, mid-merge, offline, bare,
-symlinked, vendored) and assert on the *decision*, not the formatting —
-plus a cross-check that ahead/behind matches what `git rev-list` reports.
+Every test builds real git repositories in a temp dir — in each state pulli
+reasons about (behind, ahead, diverged, dirty, detached, mid-merge, offline,
+bare, symlinked, vendored, nested) — and asserts on the *decision*, plus a
+cross-check that ahead/behind matches what `git rev-list` reports.
 
 ## Layout
 
@@ -223,11 +252,17 @@ plus a cross-check that ahead/behind matches what `git rev-list` reports.
 src/pulli/
 ├── cli.py        # argparse entry point (tree + pull subcommands)
 ├── discovery.py  # tree walk: repos, nested repos, submodules, symlinks, bare
-├── status.py     # per-repo git status (branch, ahead/behind, dirty, operation)
+├── status.py     # per-repo git status, three git calls: branch, upstream,
+│                 #   ahead/behind, dirty, remotes, operation in progress
+├── state.py      # the one classifier and its tables: glyph, colour, order
 ├── pull.py       # the decision: what to skip, what to fast-forward
-└── tree.py       # ANSI tree renderer with credential scrubbing
+├── tree.py       # renderer: flat list, tree, live terminal, credential scrubbing
+├── style.py      # ANSI palette, the color gate, padding and highlighting
+├── spinner.py    # the stderr progress spinner (TTY only)
+└── update.py     # the once-a-day PyPI check behind --version
 ```
 
-`status.py` is the only module that shells out for status; `tree.py` renders
-from the fields it fills in. That keeps git to one call per repo and keeps
-credential scrubbing in exactly one place.
+`status.py` is the only module that asks git what a repo looks like;
+everything else is a lookup on the fields it fills in, through the single
+classifier in `state.py` — so the list, the tree and the pull report cannot
+disagree about a repo.
