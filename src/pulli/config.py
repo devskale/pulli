@@ -1,0 +1,468 @@
+"""Canonical configuration — layered XDG + local TOML settings with origin tracking.
+
+Follows SOTA CLI conventions (git, gh, uv, mise, jj, ripgrep) with a single
+canonical schema and strict 5-layer precedence (highest to lowest):
+
+  1. CLI flags / positional arguments
+  2. Environment variables (`PULLI_<KEY>`, plus `PULLI_CONFIG`)
+  3. Local / workspace config (nearest `.pulli.toml` walking up from cwd)
+  4. User global config (`$XDG_CONFIG_HOME/pulli/config.toml`, default `~/.config/pulli/config.toml`)
+  5. Canonical built-in defaults
+
+Zero external dependencies: stdlib `tomllib` (Python 3.11+) reads TOML;
+writing emits clean, commented or sorted canonical TOML atomically via
+temp file + `os.replace`.
+"""
+from __future__ import annotations
+
+import os
+import tempfile
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+#: Default location where `pulli clone` stores cloned repositories.
+DEFAULT_CLONES_DIR = "~/code/clones"
+
+#: Filename for workspace / directory-scoped overrides.
+LOCAL_CONFIG_NAME = ".pulli.toml"
+
+
+@dataclass(frozen=True)
+class SettingSpec:
+    """One canonical configuration key."""
+
+    key: str
+    kind: str  # "path" | "str" | "int" | "float" | "bool" | "choice"
+    default: Any
+    env: str
+    description: str
+    choices: tuple[str, ...] = ()
+
+
+#: The single canonical settings registry. Order defines display and TOML output.
+SETTINGS: tuple[SettingSpec, ...] = (
+    SettingSpec(
+        key="root",
+        kind="path",
+        default=".",
+        env="PULLI_ROOT",
+        description="Default directory to scan/search when no path is given.",
+    ),
+    SettingSpec(
+        key="clones_dir",
+        kind="path",
+        default=DEFAULT_CLONES_DIR,
+        env="PULLI_CLONES_DIR",
+        description="Default folder where `pulli clone` places new repositories.",
+    ),
+    SettingSpec(
+        key="links_dir",
+        kind="str",
+        default=".links",
+        env="PULLI_LINKS_DIR",
+        description="Subdirectory name used by `pulli clone --link`.",
+    ),
+    SettingSpec(
+        key="clone_protocol",
+        kind="choice",
+        default="https",
+        env="PULLI_CLONE_PROTOCOL",
+        description="Protocol for `owner/repo` shorthand in `pulli clone`.",
+        choices=("https", "ssh"),
+    ),
+    SettingSpec(
+        key="max_depth",
+        kind="int",
+        default=2,
+        env="PULLI_MAX_DEPTH",
+        description="Default --max-depth for repository discovery.",
+    ),
+    SettingSpec(
+        key="timeout",
+        kind="float",
+        default=10.0,
+        env="PULLI_TIMEOUT",
+        description="Default fetch timeout in seconds.",
+    ),
+    SettingSpec(
+        key="workers",
+        kind="int",
+        default=8,
+        env="PULLI_WORKERS",
+        description="Default parallel worker count for fetch and status.",
+    ),
+    SettingSpec(
+        key="follow_symlinks",
+        kind="bool",
+        default=True,
+        env="PULLI_FOLLOW_SYMLINKS",
+        description="Follow symlinks during discovery by default.",
+    ),
+)
+
+_SPECS: dict[str, SettingSpec] = {s.key: s for s in SETTINGS}
+VALID_KEYS: tuple[str, ...] = tuple(s.key for s in SETTINGS)
+
+# Optional nested TOML aliases accepted when users hand-author sectioned TOML.
+_TABLE_ALIASES: dict[tuple[str, str], str] = {
+    ("scan", "root"): "root",
+    ("scan", "max_depth"): "max_depth",
+    ("scan", "timeout"): "timeout",
+    ("scan", "workers"): "workers",
+    ("scan", "follow_symlinks"): "follow_symlinks",
+    ("clone", "dir"): "clones_dir",
+    ("clone", "clones_dir"): "clones_dir",
+    ("clone", "protocol"): "clone_protocol",
+    ("clone", "links_dir"): "links_dir",
+}
+
+
+@dataclass(frozen=True)
+class ResolvedSetting:
+    """An effective setting value together with where it came from."""
+
+    key: str
+    value: Any
+    origin: str  # "default" | "user" | "local" | "env"
+    source: str | None = None  # file path or env var name
+
+
+def config_path() -> Path:
+    """Canonical user config path (honors PULLI_CONFIG and XDG_CONFIG_HOME)."""
+    override = os.environ.get("PULLI_CONFIG")
+    if override:
+        return Path(override).expanduser()
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg).expanduser() if xdg else Path.home() / ".config"
+    return base / "pulli" / "config.toml"
+
+
+def find_local_config(start: Path | None = None) -> Path | None:
+    """Walk upward from `start` (default cwd) for the nearest `.pulli.toml`."""
+    if os.environ.get("PULLI_NO_LOCAL_CONFIG", "").strip().lower() in ("1", "true", "yes"):
+        return None
+    cur = (start or Path.cwd()).expanduser()
+    try:
+        cur = cur.resolve()
+    except (OSError, RuntimeError):
+        cur = cur.absolute()
+    if cur.is_file():
+        cur = cur.parent
+    user_p: Path | None = None
+    try:
+        user_p = config_path().resolve()
+    except (OSError, RuntimeError):
+        pass
+    for directory in (cur, *cur.parents):
+        candidate = directory / LOCAL_CONFIG_NAME
+        if candidate.is_file():
+            try:
+                if user_p is not None and candidate.resolve() == user_p:
+                    continue
+            except (OSError, RuntimeError):
+                pass
+            return candidate
+    return None
+
+
+def parse_value(key: str, raw: Any) -> Any:
+    """Validate and coerce `raw` for canonical config `key`, or raise ValueError."""
+    spec = _SPECS.get(key)
+    if spec is None:
+        known = ", ".join(VALID_KEYS)
+        raise ValueError(f"unknown config key {key!r} (valid: {known})")
+
+    if spec.kind == "path":
+        s = str(raw).strip()
+        if not s:
+            raise ValueError(f"{key} cannot be empty")
+        return s
+
+    if spec.kind == "str":
+        s = str(raw).strip()
+        if not s or "/" in s or "\\" in s or s in (".", ".."):
+            raise ValueError(f"{key} must be a single directory name (e.g. '.links')")
+        return s
+
+    if spec.kind == "int":
+        if isinstance(raw, bool):
+            raise ValueError(f"{key} must be an integer")
+        n = int(raw)
+        if key == "max_depth" and n < 0:
+            raise ValueError("max_depth must be >= 0")
+        if key == "workers" and n < 1:
+            raise ValueError("workers must be >= 1")
+        return n
+
+    if spec.kind == "float":
+        if isinstance(raw, bool):
+            raise ValueError(f"{key} must be a number")
+        x = float(raw)
+        if x <= 0:
+            raise ValueError("timeout must be > 0")
+        return x
+
+    if spec.kind == "bool":
+        if isinstance(raw, bool):
+            return raw
+        s = str(raw).strip().lower()
+        if s in ("1", "true", "yes", "on"):
+            return True
+        if s in ("0", "false", "no", "off"):
+            return False
+        raise ValueError(f"{key} must be true or false")
+
+    if spec.kind == "choice":
+        s = str(raw).strip().lower()
+        if s not in spec.choices:
+            opts = " or ".join(repr(c) for c in spec.choices)
+            raise ValueError(f"{key} must be {opts}")
+        return s
+
+    raise ValueError(f"unsupported key {key!r}")
+
+
+def _read_toml_file(path: Path | None) -> dict[str, Any]:
+    """Read and validate canonical keys from a TOML file; {} when missing/invalid."""
+    if path is None or not path.is_file():
+        return {}
+    try:
+        raw = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+
+    out: dict[str, Any] = {}
+    # Accept optional sectioned tables first so explicit top-level keys win.
+    for section, body in raw.items():
+        if isinstance(body, dict):
+            for subkey, val in body.items():
+                canonical = _TABLE_ALIASES.get((section, subkey))
+                if canonical:
+                    try:
+                        out[canonical] = parse_value(canonical, val)
+                    except ValueError:
+                        pass
+    for key, val in raw.items():
+        if key in _SPECS:
+            try:
+                out[key] = parse_value(key, val)
+            except ValueError:
+                pass
+    return out
+
+
+def resolve_settings(start: Path | None = None) -> dict[str, ResolvedSetting]:
+    """Resolve every canonical setting with full precedence and origin info."""
+    user_p = config_path()
+    local_p = find_local_config(start)
+    user_data = _read_toml_file(user_p)
+    local_data = _read_toml_file(local_p)
+
+    resolved: dict[str, ResolvedSetting] = {}
+    for spec in SETTINGS:
+        val: Any = spec.default
+        origin = "default"
+        source: str | None = None
+
+        if spec.key in user_data:
+            val = user_data[spec.key]
+            origin = "user"
+            source = str(user_p)
+
+        if spec.key in local_data:
+            val = local_data[spec.key]
+            origin = "local"
+            source = str(local_p)
+
+        env_raw = os.environ.get(spec.env)
+        if env_raw is not None and env_raw.strip() != "":
+            try:
+                val = parse_value(spec.key, env_raw)
+                origin = "env"
+                source = spec.env
+            except ValueError:
+                pass
+
+        resolved[spec.key] = ResolvedSetting(spec.key, val, origin, source)
+    return resolved
+
+
+def load_config(start: Path | None = None) -> dict[str, Any]:
+    """Return merged effective values for all configured (non-default) + default keys."""
+    resolved = resolve_settings(start)
+    return {k: rs.value for k, rs in resolved.items()}
+
+
+def load_file_config(*, local: bool = False) -> tuple[dict[str, Any], Path]:
+    """Return raw validated entries from either the user or local config file."""
+    path = (find_local_config() or (Path.cwd() / LOCAL_CONFIG_NAME)) if local else config_path()
+    return _read_toml_file(path), path
+
+
+def _format_toml_value(val: Any) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        return f"{val:g}"
+    escaped = str(val).replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
+def _write_atomic(path: Path, text: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".pulli.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        os.replace(tmp_name, path)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def save_config(data: dict[str, Any], *, path: Path | None = None) -> Path:
+    """Write validated canonical keys atomically to `path` (default user config)."""
+    target = path or config_path()
+    lines = ["# pulli configuration — https://github.com/devskale/pulli"]
+    for spec in SETTINGS:
+        if spec.key in data:
+            val = parse_value(spec.key, data[spec.key])
+            lines.append(f"{spec.key} = {_format_toml_value(val)}")
+    return _write_atomic(target, "\n".join(lines) + "\n")
+
+
+def canonical_template(*, include_values: dict[str, Any] | None = None) -> str:
+    """Render a documented canonical config.toml template with all settings."""
+    overrides = include_values or {}
+    lines = [
+        "# pulli canonical configuration",
+        "# Precedence: CLI flags > PULLI_* env > .pulli.toml > ~/.config/pulli/config.toml > defaults",
+        "",
+    ]
+    for spec in SETTINGS:
+        lines.append(f"# {spec.description}  (env: {spec.env})")
+        if spec.key in overrides:
+            lines.append(f"{spec.key} = {_format_toml_value(overrides[spec.key])}")
+        else:
+            lines.append(f"# {spec.key} = {_format_toml_value(spec.default)}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def init_config(*, local: bool = False, force: bool = False) -> tuple[Path, bool]:
+    """Create a canonical commented config file. Returns `(path, created)`."""
+    target = (Path.cwd() / LOCAL_CONFIG_NAME) if local else config_path()
+    if target.exists() and not force:
+        return target, False
+    _write_atomic(target, canonical_template())
+    return target, True
+
+
+def set_value(key: str, raw: Any, *, local: bool = False) -> tuple[Any, Path]:
+    """Validate, persist `key = raw`, and return `(parsed_value, path)`."""
+    val = parse_value(key, raw)
+    data, path = load_file_config(local=local)
+    if local and not path.exists():
+        path = Path.cwd() / LOCAL_CONFIG_NAME
+    data[key] = val
+    return val, save_config(data, path=path)
+
+
+def unset_value(key: str, *, local: bool = False) -> tuple[bool, Path]:
+    """Remove `key` from config file if present. Returns `(removed, path)`."""
+    if key not in _SPECS:
+        known = ", ".join(VALID_KEYS)
+        raise ValueError(f"unknown config key {key!r} (valid: {known})")
+    data, path = load_file_config(local=local)
+    removed = key in data
+    data.pop(key, None)
+    if removed:
+        save_config(data, path=path)
+    return removed, path
+
+
+def _expand_path(raw: str) -> Path:
+    return Path(os.path.expandvars(raw)).expanduser()
+
+
+def effective_root(
+    cli_root: str | None = None,
+    resolved: dict[str, ResolvedSetting] | None = None,
+) -> str:
+    """Default scan root string: CLI arg > PULLI_ROOT > .pulli.toml > config.toml > '.'."""
+    if cli_root:
+        return cli_root
+    rs = (resolve_settings() if resolved is None else resolved)["root"]
+    return os.path.expandvars(str(rs.value))
+
+
+def effective_clones_dir(
+    cli_dir: str | None = None,
+    resolved: dict[str, ResolvedSetting] | None = None,
+) -> Path:
+    """Default clones dir: CLI > PULLI_CLONES_DIR > config > <root>/clones (if root set) > ~/code/clones."""
+    if cli_dir:
+        return _expand_path(cli_dir)
+    all_rs = resolve_settings() if resolved is None else resolved
+    clones_rs = all_rs["clones_dir"]
+    if clones_rs.origin != "default":
+        return _expand_path(str(clones_rs.value))
+    root_rs = all_rs["root"]
+    if root_rs.origin != "default":
+        return _expand_path(str(root_rs.value)) / "clones"
+    return _expand_path(str(clones_rs.value))
+
+
+def search_roots(
+    cli_root: str | None = None,
+    resolved: dict[str, ResolvedSetting] | None = None,
+) -> list[Path]:
+    """Ordered, deduplicated directories to search for repos by name.
+
+    * Explicit `cli_root` always wins alone.
+    * Otherwise uses configured `root` if non-default, plus configured
+      `clones_dir` if non-default and outside `root`.
+    * When neither is explicitly configured, falls back to `.`.
+    """
+    if cli_root:
+        return [_expand_path(cli_root)]
+
+    all_rs = resolve_settings() if resolved is None else resolved
+    raw_roots: list[Path] = []
+    if all_rs["root"].origin != "default":
+        raw_roots.append(_expand_path(str(all_rs["root"].value)))
+    if all_rs["clones_dir"].origin != "default":
+        raw_roots.append(_expand_path(str(all_rs["clones_dir"].value)))
+
+    if not raw_roots:
+        return [Path(".")]
+
+    # Drop a clones_dir that is already inside an earlier root so we don't
+    # walk the same subtree twice.
+    resolved_roots: list[tuple[Path, Path]] = []
+    for p in raw_roots:
+        try:
+            rp = p.resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        if not rp.is_dir():
+            continue
+        if any(rp == prev_r or prev_r in rp.parents for _, prev_r in resolved_roots):
+            continue
+        resolved_roots.append((p, rp))
+    return [p for p, _ in resolved_roots] or [raw_roots[0]]
+
+
+def key_help() -> list[tuple[str, str]]:
+    """(key, description) pairs for help output."""
+    return [(s.key, s.description) for s in SETTINGS]

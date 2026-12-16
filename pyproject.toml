@@ -16,6 +16,11 @@ classifiers = [
 ]
 dependencies = []
 
+[project.urls]
+Homepage = "https://github.com/devskale/pulli"
+Repository = "https://github.com/devskale/pulli"
+Issues = "https://github.com/devskale/pulli/issues"
+
 [project.scripts]
 pulli = "pulli.cli:main"
 

@@ -40,11 +40,14 @@ uv tool install --force .
 ## Usage
 
 ```bash
-pulli                          # status list of the current dir
+pulli                          # status list of configured root (or current dir)
 pulli ~/code                   # status list of ~/code  (= `pulli tree ~/code`)
 pulli --no-fetch ~/code        # flags may come before or after the path
 pulli pull                     # pull the repos that are behind
+pulli pull herdr               # pull a repo by name under your configured root
 pulli pull --dry-run ~/code    # show what would be pulled, don't pull
+pulli find caretcms            # fast offline repo search
+pulli clone owner/repo --link  # clone into clones_dir and link into ./.links/
 ```
 
 ### `tree` (default)
@@ -58,6 +61,7 @@ repo, sorted by path — with no directory scaffolding and no `node_modules`/
 | `--tree` | show the full directory tree instead of the flat repo list |
 | `--behind` | only the repos that need a pull |
 | `--attention` | only dirty / diverged / behind / broken repos — what needs you first |
+| `-m`, `--match Q` | only repos whose name or path matches `Q` (substring or fuzzy) |
 | `--no-summary` | omit the one-line summary under the list |
 | `--no-fetch` | don't fetch remotes before showing status |
 | `--no-symlinks` | don't follow symlinks (default: follow, marked) |
@@ -80,6 +84,81 @@ way out when nothing is reachable. On a real terminal the list appears
 immediately with a `…` per repo and fills in as statuses arrive; a spinner
 on stderr counts the fetches. Piped or captured output has neither, and
 stays byte-clean. Ctrl-C exits with 130 and one line, not a traceback.
+
+### `find`
+
+Fast, offline repo search (discovery only — no `git status`, no network):
+
+```bash
+pulli find                    # list all repos under configured root / clones_dir
+pulli find caretcms           # substring or fuzzy match (e.g. `cmjw` → clones/caretcms-jw)
+pulli find -1 --abs herdr     # print top match as an absolute path
+cd "$(pulli find --abs | fzf)"
+```
+
+You can also pass a repo name directly to `pulli <name>` or `pulli pull <name>` from any directory once `root` or `clones_dir` is configured.
+
+### `clone`
+
+Clone a repo into your configured clones directory (default `~/code/clones`), optionally symlinking it into a project's `.links/` folder:
+
+```bash
+pulli clone owner/repo                 # clones into ~/code/clones/repo
+pulli clone owner/repo --link          # ... and symlinks ./.links/repo -> ~/code/clones/repo
+pulli clone owner/repo --link ~/proj   # ... and symlinks ~/proj/.links/repo
+pulli clone https://... --into ~/dir   # override destination folder
+```
+
+If the repo is already cloned in `clones_dir`, `pulli clone` leaves it untouched and still creates the `.links/` symlink when `--link` is given.
+
+### `config`
+
+Canonical settings follow the standard 5-layer precedence (highest to lowest):
+
+1. CLI flags / positional arguments
+2. Environment variables (`PULLI_<KEY>`, plus `PULLI_CONFIG`)
+3. Workspace-local `.pulli.toml` (nearest file walking up from cwd)
+4. User config (`$XDG_CONFIG_HOME/pulli/config.toml`, default `~/.config/pulli/config.toml`)
+5. Built-in canonical defaults
+
+| key | env var | default | meaning |
+| --- | --- | --- | --- |
+| `root` | `PULLI_ROOT` | `.` | default scan/search root when no path is given |
+| `clones_dir` | `PULLI_CLONES_DIR` | `~/code/clones` | destination for `pulli clone` (derives `<root>/clones` if `root` is set) |
+| `links_dir` | `PULLI_LINKS_DIR` | `.links` | subdirectory name used by `pulli clone --link` |
+| `clone_protocol` | `PULLI_CLONE_PROTOCOL` | `https` | `https` or `ssh` for `owner/repo` shorthand |
+| `max_depth` | `PULLI_MAX_DEPTH` | `2` | default `--max-depth` |
+| `timeout` | `PULLI_TIMEOUT` | `10` | default fetch timeout (seconds) |
+| `workers` | `PULLI_WORKERS` | `8` | default parallel workers |
+| `follow_symlinks` | `PULLI_FOLLOW_SYMLINKS` | `true` | follow symlinks by default |
+
+```bash
+pulli config                           # show every canonical setting + its origin
+pulli config --json                    # machine-readable settings + origins
+pulli config init                      # scaffold commented ~/.config/pulli/config.toml
+pulli config edit                      # open config in $VISUAL / $EDITOR
+pulli config set root ~/code           # persist user setting
+pulli config set --local max_depth 3   # persist workspace override in ./.pulli.toml
+pulli config get clones_dir --origin   # show effective value and where it came from
+pulli config unset root
+```
+
+### `completion`
+
+Native shell tab-completion for subcommands, flags, and your discovered repo names:
+
+```bash
+# zsh (~/.zshrc)
+eval "$(pulli completion zsh --with-cd)"
+
+# bash (~/.bashrc)
+eval "$(pulli completion bash --with-cd)"
+
+# fish (~/.config/fish/config.fish)
+pulli completion fish --with-cd | source
+```
+
+`--with-cd` also adds a tab-completed `pcd [query]` function to jump directly into any repo (using `fzf` when called with no arguments).
 
 ### `update`
 
@@ -182,7 +261,7 @@ yellow or red.
 │   ├── pi       ↓  ↓33 ↑0   main    earendil-works/pi
 │   └── gogcli   ◐  ↓0  ↑0   dirty 5  main  openclaw/gogcli
 ├── handoffs -> code/skaleshare/handoffs (alias)
-├── kontext.one  ↕  ↓0  ↑3   diverged  main  devskale/kontext.one
+├── kontext.one  ↕  ↓2  ↑3   diverged  main  devskale/kontext.one
 │   ├── klark0     ●  ↓0  ↑0   dev      devskale/klark0
 │   └── python-utils (submodule)  ●  ↓0 ↑0  main
 └── backups/
@@ -250,8 +329,12 @@ cross-check that ahead/behind matches what `git rev-list` reports.
 
 ```
 src/pulli/
-├── cli.py        # argparse entry point (tree + pull subcommands)
+├── cli.py        # argparse entry point (tree, pull, find, clone, config, completion, update)
+├── config.py     # XDG TOML config (~/.config/pulli/config.toml) + env overrides
 ├── discovery.py  # tree walk: repos, nested repos, submodules, symlinks, bare
+├── search.py     # fast offline repo search and fuzzy ranking
+├── clone.py      # clone into clones_dir + safe .links/ symlinking
+├── completion.py # zsh/bash/fish completion scripts and fast repo completer
 ├── status.py     # per-repo git status, three git calls: branch, upstream,
 │                 #   ahead/behind, dirty, remotes, operation in progress
 ├── state.py      # the one classifier and its tables: glyph, colour, order
@@ -259,7 +342,7 @@ src/pulli/
 ├── tree.py       # renderer: flat list, tree, live terminal, credential scrubbing
 ├── style.py      # ANSI palette, the color gate, padding and highlighting
 ├── spinner.py    # the stderr progress spinner (TTY only)
-└── update.py     # the once-a-day PyPI check behind --version
+└── update.py     # PyPI version check and cache behind --version / update
 ```
 
 `status.py` is the only module that asks git what a repo looks like;

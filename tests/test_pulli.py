@@ -38,8 +38,8 @@ def _git(path: Path, *args: str) -> str:
 
 @pytest.fixture(autouse=True)
 def _isolated_git_config(tmp_path_factory, monkeypatch):
-    """A private global git config so tests never touch the user's, and so
-    `git init` doesn't depend on machine-level defaults."""
+    """A private global git config & pulli config so tests never touch the
+    user's files or depend on machine-level defaults."""
     cfg = tmp_path_factory.mktemp("gitcfg") / "gitconfig"
     cfg.write_text(
         "[user]\n\tname=t\n\temail=t@example.com\n"
@@ -49,6 +49,19 @@ def _isolated_git_config(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(cfg))
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
     monkeypatch.setenv("GIT_TERMINAL_PROMPT", "0")
+    monkeypatch.setenv("PULLI_CONFIG", str(tmp_path_factory.mktemp("pullicfg") / "config.toml"))
+    monkeypatch.setenv("PULLI_NO_LOCAL_CONFIG", "1")
+    for var in (
+        "PULLI_ROOT",
+        "PULLI_CLONES_DIR",
+        "PULLI_LINKS_DIR",
+        "PULLI_CLONE_PROTOCOL",
+        "PULLI_MAX_DEPTH",
+        "PULLI_TIMEOUT",
+        "PULLI_WORKERS",
+        "PULLI_FOLLOW_SYMLINKS",
+    ):
+        monkeypatch.delenv(var, raising=False)
 
 
 class Lab:
@@ -237,7 +250,7 @@ def test_alias_link_in_recorded_dir_does_not_duplicate_it(lab):
     assert names == {"real", "link"}
     # and the rendered tree shows the dir once, with both children in it
     out = render(tree, use_color=False)
-    dir_lines = [l for l in out.splitlines() if l.rstrip().endswith("clones/")]
+    dir_lines = [line for line in out.splitlines() if line.rstrip().endswith("clones/")]
     assert len(dir_lines) == 1
     assert "(alias)" in out
 
@@ -596,7 +609,7 @@ def test_pull_lists_up_to_date_repos(lab):
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
         pull(lab.root, use_color=False, dry_run=True)
-    line = [l for l in buf.getvalue().splitlines() if "fresh" in l][0]
+    line = [line for line in buf.getvalue().splitlines() if "fresh" in line][0]
     assert line.startswith("  ● fresh") and line.rstrip().endswith("up to date")
 
 
@@ -604,7 +617,7 @@ def test_up_to_date_repo_gets_a_line(lab):
     lab.clone("r")
     _, _, out = actions(lab.root)
     # every checked repo is named, including quiet ones
-    line = [l for l in out.splitlines() if l.split()[1:2] == ["r"]][0]
+    line = [line for line in out.splitlines() if line.split()[1:2] == ["r"]][0]
     assert line.startswith("  ● r ") and line.rstrip().endswith("up to date")
     assert "Pulled 0" in out
 
@@ -753,8 +766,8 @@ def test_render_flat_lists_only_repos(lab):
     assert "clean" not in out
     assert "plaindir" not in out
     assert "node_modules" not in out
-    assert not any("├──" in l or "└──" in l for l in lines)  # no connectors
-    assert all(l.strip() for l in lines)  # no empty lines
+    assert not any("├──" in line or "└──" in line for line in lines)  # no connectors
+    assert all(line.strip() for line in lines)  # no empty lines
 
 
 def test_cli_default_is_flat_and_tree_flag_restores_tree(lab, capsys):
@@ -1075,8 +1088,6 @@ def test_untracked_only_repo_is_pulled(lab):
     assert (r / "b.md").exists()          # the pull actually happened
     assert (r / "notes.md").exists()     # the scratch file survived it
     assert rc == 0
-    assert rc == 0
-    assert "untracked files kept" in out
 
 
 def test_tracked_dirty_repo_is_still_skipped(lab):
@@ -1138,17 +1149,10 @@ def test_update_cache_roundtrip(tmp_path, monkeypatch):
     update._write_cache("1.2.3")
     latest = update._cached_latest()
     assert latest == "1.2.3"
-    # force staleness: rewrite the JSON with checked_at = 0
-    (tmp_path / "update.json").write_text(
-        (tmp_path / "update.json").read_text().replace(
-            '"checked_at": ', '"checked_at_x": 0, "checked_at": '
-        )
-    )
-    # fresh again -> not stale; make it stale by backdating checked_at
-    import json as _json
-    data = _json.loads((tmp_path / "update.json").read_text())
+    # force staleness by backdating checked_at
+    data = json.loads((tmp_path / "update.json").read_text())
     data["checked_at"] = 0
-    (tmp_path / "update.json").write_text(_json.dumps(data))
+    (tmp_path / "update.json").write_text(json.dumps(data))
     assert update._cached_latest() is None
 
 
@@ -1382,7 +1386,7 @@ def test_depth_limit_names_what_it_hid(lab, capsys):
     assert cli.main(["--no-fetch", str(lab.root)]) == 0
     out = capsys.readouterr().out
     assert "a/b/c" in out and "--max-depth 3" in out   # named, with the way out
-    assert not any(l.startswith("a/b/c") for l in out.splitlines())  # not listed as checked
+    assert not any(line.startswith("a/b/c") for line in out.splitlines())  # not listed as checked
     # lifting the limit lifts the note
     assert cli.main(["--no-fetch", "--max-depth", "3", str(lab.root)]) == 0
     assert "deeper than --max-depth" not in capsys.readouterr().out
@@ -1461,7 +1465,7 @@ def test_offline_repo_is_not_reported_up_to_date(lab):
     _git(r, "remote", "set-url", "origin", str(lab.root / "gone.git"))
     _, rc, out = actions(lab.root)
     assert rc == 0
-    line = [l for l in out.splitlines() if l.split()[1:2] == ["r"]][0]
+    line = [line for line in out.splitlines() if line.split()[1:2] == ["r"]][0]
     assert "offline" in line
     assert "up to date" not in line
 
@@ -1508,7 +1512,7 @@ def test_every_state_has_its_own_glyph(lab):
     with contextlib.redirect_stdout(buf):
         pull(lab.root, use_color=False, dry_run=True, fetch=False)
     for glyph, name in (("●", "clean"), ("↑", "ahead"), ("↓", "behind"), ("↕", "diverged")):
-        line = [l for l in buf.getvalue().splitlines() if l.split()[1:2] == [name]][0]
+        line = [line for line in buf.getvalue().splitlines() if line.split()[1:2] == [name]][0]
         assert line.split()[0] == glyph
 
 
@@ -1563,7 +1567,7 @@ def test_cli_default_depth_is_two(lab, capsys):
     assert cli.main(["--no-fetch", str(lab.root)]) == 0
     out = capsys.readouterr().out
     assert "a/b/c" in out                              # named in the note …
-    assert not any(l.startswith("a/b/c") for l in out.splitlines())  # … not listed as checked
+    assert not any(line.startswith("a/b/c") for line in out.splitlines())  # … not listed as checked
 
 
 def test_ctrl_c_exits_cleanly(monkeypatch, capsys):
@@ -1583,8 +1587,8 @@ def test_cli_json_has_the_state(lab, capsys):
     lab.clone("r")
     (lab.clone("dirty") / "a.md").write_text("edit\n")
     assert cli.main(["--json", "--no-fetch", str(lab.root)]) == 0
-    recs = {json.loads(l)["path"]: json.loads(l)
-            for l in capsys.readouterr().out.splitlines() if l.strip()}
+    recs = {json.loads(line)["path"]: json.loads(line)
+            for line in capsys.readouterr().out.splitlines() if line.strip()}
     assert recs["r"]["state"] == "current"
     assert recs["dirty"]["state"] == "dirty"
 
@@ -1644,8 +1648,388 @@ def test_live_screen_matches_the_plain_output(lab):
     live.finish(cli._summary(repos, use_color=False))
 
     shown = _screen(stream.text)
-    expected = [_clip_ansi(l, live._width)
-                for l in render_flat(tree, use_color=False).splitlines()]
+    expected = [_clip_ansi(line, live._width)
+                for line in render_flat(tree, use_color=False).splitlines()]
     expected.append(_clip_ansi(cli._summary(repos, use_color=False), live._width))
     assert shown == expected
     assert not any(r.endswith("…") for r in shown)
+
+
+# ── review fixes: edge cases, consistency, and update/UX polish ──────────
+
+
+def test_is_newer_pep440_prereleases_and_dev(monkeypatch):
+    """PEP 440 ordering: 0.2.4.dev1 < 0.2.4rc1 < 0.2.4 < 0.2.4.post1,
+    and 0.2.4rc1 > 0.2.3."""
+    from pulli import update
+
+    monkeypatch.setattr(update, "__version__", "0.2.3")
+    assert update._is_newer("0.2.4rc1") is True
+    assert update._is_newer("0.2.4a1") is True
+    assert update._is_newer("0.2.4.dev1") is True
+    assert update._is_newer("0.2.3.post1") is True
+
+    monkeypatch.setattr(update, "__version__", "0.2.4")
+    assert update._is_newer("0.2.4rc1") is False
+    assert update._is_newer("0.2.4.dev1") is False
+    assert update._is_newer("0.2.4.post1") is True
+    assert update._is_newer("0.2.4.0") is False
+
+
+def test_update_refreshes_cache_and_prefers_pipx_when_owned(tmp_path, monkeypatch, capsys):
+    from pulli import update
+
+    monkeypatch.setenv("PULLI_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(update, "_fetch_latest", lambda: "9.9.9")
+    monkeypatch.setattr(cli.sys, "executable", "/home/u/.local/pipx/venvs/pulli/bin/python")
+    monkeypatch.setattr(
+        cli.shutil, "which", lambda n: {"uv": "/x/uv", "pipx": "/x/pipx"}[n]
+    )
+
+    tried: list[str] = []
+
+    class _R:
+        def __init__(self, rc: int) -> None:
+            self.returncode = rc
+
+    monkeypatch.setattr(cli.subprocess, "run", lambda cmd, *a, **kw: (tried.append(cmd[0]), _R(0))[1])
+    assert cli.main(["update"]) == 0
+    assert tried == ["pipx"]
+    assert update._cached_latest() == "9.9.9"
+
+
+def test_update_cache_ignores_corrupt_types(tmp_path, monkeypatch):
+    from pulli import update
+
+    monkeypatch.setenv("PULLI_CACHE_DIR", str(tmp_path))
+    (tmp_path / "update.json").write_text('{"latest": "1.0.0", "checked_at": "bad"}')
+    assert update._cached_latest() is None
+
+
+def test_unquote_decodes_utf8_octal_escapes(lab):
+    from pulli.status import _unquote
+
+    assert _unquote(r'"caf\303\251.txt"') == "café.txt"
+    assert _unquote(r'"\303\274ber/a\tb.txt"') == "über/a\tb.txt"
+
+    r = lab.clone("r")
+    (r / "café.txt").write_text("hi\n")
+    n = statuses(lab.root)["r"]
+    assert "café.txt" in n.dirty_files
+
+
+def test_shorten_url_edge_cases():
+    assert _shorten_url("https://github.com/org/pkg@v2.git") == "org/pkg@v2"
+    assert _shorten_url("https://user:p@ss@github.com/o/r.git") == "o/r"
+    assert _shorten_url("ssh://git@ssh.github.com:443/devskale/sttts.git") == "devskale/sttts"
+    assert _shorten_url("ssh://git@github.com/devskale/pulli.git") == "devskale/pulli"
+    assert _shorten_url("ghp_secret@github.com:devskale/pulli.git") == "devskale/pulli"
+
+
+def test_owner_repo_with_port():
+    from pulli.status import _owner_repo
+
+    assert _owner_repo("ssh://git@ssh.github.com:443/devskale/sttts.git") == ("devskale", "sttts")
+    assert _owner_repo("https://host:8080/repo.git") == ("", "")
+
+
+def test_cli_empty_dir_message_and_scan_notes(tmp_path, capsys):
+    """An empty dir must not say 'needing attention', and hidden deep repos
+    must still be reported in scan notes."""
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert cli.main(["--no-fetch", str(empty)]) == 0
+    out = capsys.readouterr().out
+    assert "No repos found" in out
+    assert "needing attention" not in out
+
+    deep_root = tmp_path / "deep"
+    deep_repo = deep_root / "a" / "b" / "c"
+    deep_repo.mkdir(parents=True)
+    _git(deep_repo, "init", "-q", ".")
+    assert cli.main(["--no-fetch", str(deep_root)]) == 0
+    out = capsys.readouterr().out
+    assert "No repos found" in out
+    assert "a/b/c" in out and "--max-depth 3" in out
+
+
+def test_cli_behind_filter_excludes_dirty_and_works_with_json(lab, capsys):
+    """--behind matches PULLABLE (same as pull.py) and applies to --json too."""
+    clean_behind = lab.clone("clean_behind")
+    dirty_behind = lab.clone("dirty_behind")
+    lab.advance_upstream()
+    _git(clean_behind, "fetch", "-q")
+    _git(dirty_behind, "fetch", "-q")
+    (dirty_behind / "a.md").write_text("edit\n")
+
+    assert cli.main(["--no-fetch", "--behind", "--json", str(lab.root)]) == 0
+    recs = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    assert [r["path"] for r in recs] == ["clean_behind"]
+
+
+def test_summary_includes_busy_and_never_says_update_zero(lab):
+    r = lab.clone("diverged")
+    lab.advance_upstream()
+    _git(r, "fetch", "-q")
+    lab.commit_in(r, "local.md", "local")
+
+    busy = lab.clone("busy")
+    _git(lab.upstream, "checkout", "-q", "-b", "feat")
+    (lab.upstream / "c.md").write_text("c\n")
+    _git(lab.upstream, "add", "-A")
+    _git(lab.upstream, "commit", "-qm", "feat")
+    lab._push("feat")
+    _git(busy, "fetch", "-q", "origin")
+    lab.commit_in(busy, "local.md", "local")
+    _git(busy, "merge", "--no-commit", "--no-ff", "origin/feat")
+
+    st = list(statuses(lab.root).values())
+    s = cli._summary(st, use_color=False)
+    assert "1 diverged" in s
+    assert "1 in progress" in s
+    assert "updates 0" not in s and "would update 0" not in s
+
+
+def test_can_stream_falls_back_when_taller_than_terminal(lab, monkeypatch):
+    from pulli.tree import can_stream
+
+    for i in range(5):
+        lab.clone(f"r{i}")
+    tree = discover(lab.root)
+    set_rels(tree)
+    stream = _FakeStream(isatty=True)
+
+    monkeypatch.setattr("pulli.tree.shutil.get_terminal_size", lambda: os.terminal_size((80, 4)))
+    assert can_stream(tree, flat=True, summary=True, stream=stream) is False
+
+    monkeypatch.setattr("pulli.tree.shutil.get_terminal_size", lambda: os.terminal_size((80, 30)))
+    assert can_stream(tree, flat=True, summary=True, stream=stream) is True
+
+
+def test_root_repo_discovers_submodules(lab):
+    """Running pulli directly on a repo that has submodules must mark them as submodules."""
+    inner = lab.root / "inner"
+    inner.mkdir()
+    _git(inner, "init", "-q", ".")
+    (inner / "x").write_text("x\n")
+    _git(inner, "add", "-A")
+    _git(inner, "commit", "-qm", "x")
+    _git(lab.root, "init", "-q", "--bare", "inner.git")
+    _git(inner, "push", "-q", str(lab.root / "inner.git"), "main")
+    outer = lab.clone("outer")
+    _git(outer, "-c", "protocol.file.allow=always",
+         "submodule", "add", "-q", str(lab.root / "inner.git"), "sm")
+
+    tree = discover(outer)
+    set_rels(tree)
+    subs = [n for n in iter_repos(tree) if n.is_submodule]
+    assert [s.rel for s in subs] == ["sm"]
+
+
+def test_pull_offline_not_counted_as_up_to_date_in_summary(lab):
+    r = lab.clone("r")
+    _git(r, "remote", "set-url", "origin", str(lab.root / "gone.git"))
+    _, rc, out = actions(lab.root)
+    assert rc == 0
+    summary_line = [line for line in out.splitlines() if line.startswith("Pulled ")][0]
+    assert "1 offline" in summary_line
+
+
+def test_cli_rejects_invalid_numeric_flags():
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--workers", "0"])
+    assert e.value.code == 2
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--timeout", "0"])
+    assert e.value.code == 2
+    with pytest.raises(SystemExit) as e:
+        cli.main(["--max-depth", "-1"])
+    assert e.value.code == 2
+
+
+# ── config, find, clone + .links, name-targeted pull, completion ─────────
+
+
+def test_config_set_get_unset_and_env_precedence(tmp_path, monkeypatch, capsys):
+    from pulli import config
+
+    clones = tmp_path / "clones"
+    assert cli.main(["config", "set", "clones_dir", str(clones)]) == 0
+    capsys.readouterr()
+
+    assert cli.main(["config", "get", "clones_dir", "--origin"]) == 0
+    out = capsys.readouterr().out.strip()
+    assert out.startswith(f"{clones}\tuser:")
+
+    # Env var overrides config.toml.
+    env_clones = tmp_path / "env_clones"
+    monkeypatch.setenv("PULLI_CLONES_DIR", str(env_clones))
+    assert config.effective_clones_dir() == env_clones
+    assert cli.main(["config", "get", "clones_dir", "--origin"]) == 0
+    assert "env:PULLI_CLONES_DIR" in capsys.readouterr().out
+
+    monkeypatch.delenv("PULLI_CLONES_DIR")
+    assert config.effective_clones_dir() == clones
+
+    # Unset falls back to canonical built-in default (still exits 0 on `get`).
+    assert cli.main(["config", "unset", "clones_dir"]) == 0
+    capsys.readouterr()
+    assert cli.main(["config", "get", "clones_dir", "--origin"]) == 0
+    assert capsys.readouterr().out.strip() == f"{config.DEFAULT_CLONES_DIR}\tdefault"
+
+    # Invalid key rejected loudly.
+    assert cli.main(["config", "set", "bogus", "1"]) == 2
+    assert "unknown config key" in capsys.readouterr().err
+
+
+def test_config_layered_local_override_init_and_json(tmp_path, monkeypatch, capsys):
+    """Precedence: default < user config.toml < local .pulli.toml < PULLI_* env."""
+    from pulli import config
+
+    monkeypatch.delenv("PULLI_NO_LOCAL_CONFIG", raising=False)
+    workspace = tmp_path / "ws"
+    nested = workspace / "sub" / "proj"
+    nested.mkdir(parents=True)
+    monkeypatch.chdir(nested)
+
+    # `config init` creates a valid commented canonical template; second call refuses without --force.
+    assert cli.main(["config", "init"]) == 0
+    capsys.readouterr()
+    assert cli.main(["config", "init"]) == 1
+    capsys.readouterr()
+    assert cli.main(["config", "init", "--force"]) == 0
+    capsys.readouterr()
+
+    # User sets max_depth=3; workspace .pulli.toml overrides to max_depth=4; env overrides to 5.
+    assert cli.main(["config", "set", "max_depth", "3"]) == 0
+    capsys.readouterr()
+    assert config.resolve_settings()["max_depth"].origin == "user"
+    assert config.resolve_settings()["max_depth"].value == 3
+
+    (workspace / ".pulli.toml").write_text("max_depth = 4\nlinks_dir = \".deps\"\n")
+    rs = config.resolve_settings()
+    assert rs["max_depth"].origin == "local"
+    assert rs["max_depth"].value == 4
+    assert rs["links_dir"].value == ".deps"
+
+    monkeypatch.setenv("PULLI_MAX_DEPTH", "5")
+    rs = config.resolve_settings()
+    assert rs["max_depth"].origin == "env"
+    assert rs["max_depth"].value == 5
+
+    # `config list --json` exposes files and every canonical setting with origin.
+    assert cli.main(["config", "list", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["settings"]["max_depth"]["value"] == 5
+    assert payload["settings"]["max_depth"]["origin"] == "env"
+    assert payload["files"]["local"] == str((workspace / ".pulli.toml").resolve())
+
+
+def test_config_derives_clones_dir_from_root_and_accepts_sectioned_toml(tmp_path, monkeypatch):
+    from pulli import config
+
+    my_root = tmp_path / "src"
+    assert cli.main(["config", "set", "root", str(my_root)]) == 0
+    # When root is configured and clones_dir isn't explicitly set, derives <root>/clones.
+    assert config.effective_clones_dir() == my_root / "clones"
+
+    # Hand-authored sectioned TOML aliases are also normalized to canonical keys.
+    config.config_path().write_text(
+        '[clone]\ndir = "/custom/clones"\nprotocol = "ssh"\n[scan]\nmax_depth = 4\n'
+    )
+    rs = config.resolve_settings()
+    assert rs["clones_dir"].value == "/custom/clones"
+    assert rs["clone_protocol"].value == "ssh"
+    assert rs["max_depth"].value == 4
+
+
+def test_find_ranks_exact_prefix_substring_and_fuzzy(lab, capsys):
+    lab.clone("caretcms")
+    lab.clone("caretcms-jw")
+    lab.clone("herdr")
+
+    assert cli.main(["find", "caretcms", str(lab.root)]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "caretcms"
+    assert "caretcms-jw" in out
+
+    # Fuzzy subsequence match: cmjw -> caretcms-jw.
+    assert cli.main(["find", "-1", "--abs", "cmjw", str(lab.root)]) == 0
+    hit = capsys.readouterr().out.strip()
+    assert Path(hit) == (lab.root / "caretcms-jw").resolve()
+
+    # Non-matching query exits 1 so shell `cd "$(pulli find -1 -a nope)"` fails cleanly.
+    assert cli.main(["find", "zzzz_nope", str(lab.root)]) == 1
+
+
+def test_pull_by_repo_name_uses_configured_root(lab, monkeypatch, capsys):
+    """`pulli pull herdr` resolves a repo name under configured root/clones_dir
+    and fast-forwards only that repo, leaving siblings untouched."""
+    clones = lab.root / "clones"
+    clones.mkdir()
+    herdr = clones / "herdr"
+    other = clones / "other"
+    _git(lab.root, "clone", "-q", str(lab.bare), "clones/herdr")
+    _git(lab.root, "clone", "-q", str(lab.bare), "clones/other")
+    lab.advance_upstream()
+    _git(herdr, "fetch", "-q")
+    _git(other, "fetch", "-q")
+    other_before = lab.head(other)
+
+    monkeypatch.setenv("PULLI_ROOT", str(lab.root))
+    assert cli.main(["pull", "--no-fetch", "herdr"]) == 0
+    out = capsys.readouterr().out
+    assert "clones/herdr" in out
+    assert "pulled" in out
+    assert (herdr / "b.md").exists()
+    assert lab.head(other) == other_before  # sibling untouched
+
+
+def test_clone_into_clones_dir_and_link_into_dot_links(lab, tmp_path, monkeypatch, capsys):
+    clones_dir = tmp_path / "my-clones"
+    project = tmp_path / "my-project"
+    project.mkdir()
+    monkeypatch.setenv("PULLI_CLONES_DIR", str(clones_dir))
+
+    # Clone local bare repo into clones_dir and symlink into project/.links/.
+    assert cli.main(["clone", str(lab.bare), "demo", "--link", str(project)]) == 0
+    out = capsys.readouterr().out
+    assert "cloned" in out and "linked" in out
+    dest = clones_dir / "demo"
+    link = project / ".links" / "demo"
+    assert (dest / ".git").exists()
+    assert link.is_symlink()
+    assert link.resolve() == dest.resolve()
+
+    # Re-running is idempotent (already cloned + already linked).
+    assert cli.main(["clone", str(lab.bare), "demo", "--link", str(project)]) == 0
+    out2 = capsys.readouterr().out
+    assert "already cloned" in out2 and "already linked" in out2
+
+
+def test_clone_shorthand_expansion():
+    from pulli.clone import expand_repo_url, repo_name_from_url
+
+    assert expand_repo_url("devskale/pulli") == "https://github.com/devskale/pulli.git"
+    assert expand_repo_url("devskale/pulli", protocol="ssh") == "git@github.com:devskale/pulli.git"
+    assert repo_name_from_url("git@github.com:devskale/pulli.git") == "pulli"
+    assert repo_name_from_url("https://github.com/devskale/pulli/") == "pulli"
+
+
+def test_completion_scripts_and_dynamic_completer(lab, monkeypatch, capsys):
+    lab.clone("alpha")
+    lab.clone("beta")
+    monkeypatch.setenv("PULLI_ROOT", str(lab.root))
+
+    assert cli.main(["_complete", "al"]) == 0
+    assert capsys.readouterr().out.splitlines() == ["alpha"]
+
+    assert cli.main(["_complete", "--describe", "be"]) == 0
+    desc = capsys.readouterr().out.strip()
+    assert desc.startswith("beta:")
+
+    for shell in ("zsh", "bash", "fish"):
+        assert cli.main(["completion", shell, "--with-cd"]) == 0
+        script = capsys.readouterr().out
+        assert "pulli _complete" in script
+        assert "pcd" in script

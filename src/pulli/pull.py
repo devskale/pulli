@@ -33,6 +33,7 @@ import sys
 from pathlib import Path
 
 from .discovery import DEFAULT_MAX_DEPTH, RepoNode, discover, iter_repos, set_rels
+from .search import match_score
 from .state import classify, sort_key, view
 from .status import collect_status, fetch_all, incoming_commits, run_git
 from .style import BOLD, CYAN, DIM, GREEN, RED, YELLOW, Colorizer, pad
@@ -77,6 +78,7 @@ def pull(
     verbose: bool = False,
     timeout: float = 10.0,
     workers: int = 8,
+    match: str | None = None,
 ) -> int:
     """Pull every repo under `root` that is behind upstream.
 
@@ -101,9 +103,16 @@ def pull(
     set_rels(tree)
     # Display paths are relative to what the user typed, not the resolved
     # path, so a root reached through a symlink still reads naturally.
-    repos = sorted(iter_repos(tree), key=sort_key)  # bare repos excluded
-    if not repos:
+    repos = list(iter_repos(tree))  # bare repos excluded
+    if match:
+        repos = [n for n in repos if match_score(match, n.rel, n.name) is not None]
+        if not repos:
+            print(f"pulli: no repo matching {match!r} under {link_root or root}", file=sys.stderr)
+            return 2
+    elif not repos:
         print("No git repos found.")
+        for note in scan_notes(tree, C, max_depth):
+            print(note)
         return 0
 
     # Fetch everything *first* so one pass over the results decides what to
@@ -112,7 +121,12 @@ def pull(
     if fetch:
         fetch_all(repos, quiet=True, use_color=use_color, timeout=timeout,
                   workers=workers)
-    collect_status(tree, workers=workers)
+    if match:
+        from .status import _collect_one
+        for n in repos:
+            _collect_one(n)
+    else:
+        collect_status(tree, workers=workers)
     repos.sort(key=sort_key)
     width = max(len(n.rel) for n in repos)
 
@@ -171,8 +185,9 @@ def pull(
         for node in pullable:
             # The commits this pull will bring in — captured *before* the
             # fast-forward, while the range HEAD..upstream still exists.
+            assert node.upstream is not None
             new_commits: list[str] = []
-            if verbose and node.upstream:
+            if verbose:
                 new_commits = incoming_commits(node.path, node.upstream)
             rc, stdout, stderr = run_git(
                 node.path, "merge", "--ff-only", "--quiet", node.upstream,
@@ -200,20 +215,22 @@ def pull(
     if offline:
         # Name the repos: "1 repo(s) unreachable" without names sends the
         # reader hunting through the report for which line's ↓↑ is stale.
-        # The word matches the reason — a pulli-side timeout is not an
-        # unreachable remote (the remote may be fine, just slow).
-        names = ", ".join(n.rel for n in offline)
+        # Keep pulli-side timeouts separate from unreachable remotes so a
+        # slow remote is never mislabeled unreachable when another failed.
         timed_out = [n for n in offline if n.fetch_reason == "fetch timed out"]
-        if len(timed_out) == len(offline):
-            label = "fetch timed out"
-            hint = "(slow remote or big pack — rerun, or fetch the repo by hand)"
-        else:
-            label = "unreachable"
-            hint = "(rerun when online)"
-        print(C(
-            f"note: {len(offline)} repo(s) {label} — their ↓↑ may be "
-            f"stale {hint}.", YELLOW))
-        print(C(f"      {names}", YELLOW))
+        unreachable = [n for n in offline if n.fetch_reason != "fetch timed out"]
+        for group, label, hint in (
+            (timed_out, "fetch timed out",
+             "(slow remote or big pack — rerun with a higher --timeout, or fetch by hand)"),
+            (unreachable, "unreachable", "(rerun when online)"),
+        ):
+            if not group:
+                continue
+            names = ", ".join(n.rel for n in group)
+            print(C(
+                f"note: {len(group)} repo(s) {label} — their ↓↑ may be "
+                f"stale {hint}.", YELLOW))
+            print(C(f"      {names}", YELLOW))
     if dry_run:
         print(f"Would pull {len(pullable)} repo(s).")
     else:
@@ -226,7 +243,12 @@ def pull(
             summary += f", {counts['busy']} in progress"
         if failed:
             summary += f", {len(failed)} failed"
-        summary += f", {counts.get('current', 0)} up to date"
+        offline_current = sum(1 for n in buckets.get("current", []) if n.fetch_failed)
+        up_to_date = counts.get("current", 0) - offline_current
+        if up_to_date or not offline_current:
+            summary += f", {up_to_date} up to date"
+        if offline_current:
+            summary += f", {offline_current} offline"
         if counts.get("broken"):
             summary += f", {counts['broken']} broken"
         print(summary + ".")

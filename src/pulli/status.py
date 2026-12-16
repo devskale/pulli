@@ -23,6 +23,7 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from urllib.parse import urlparse
 
 from .discovery import RepoNode, iter_repos
 from .spinner import Spinner
@@ -101,7 +102,7 @@ def git_env() -> dict[str, str]:
 def run_git(
     repo: Path,
     *args: str,
-    timeout: int = 30,
+    timeout: float = 30,
     env: dict[str, str] | None = None,
 ) -> tuple[int, str, str]:
     """Run a git command in `repo`, return (returncode, stdout, stderr)."""
@@ -116,7 +117,7 @@ def run_git(
         )
         return r.returncode, r.stdout.strip(), r.stderr.strip()
     except subprocess.TimeoutExpired:
-        return 128, "", f"git timed out after {timeout}s"
+        return 128, "", f"git timed out after {timeout:g}s"
     except FileNotFoundError:
         return 127, "", "git executable not found"
     except OSError as e:  # e.g. cwd vanished between discovery and now
@@ -193,10 +194,12 @@ def _owner_repo(url: str) -> tuple[str, str]:
     if not url:
         return "", ""
     if "://" in url:
-        url = url.split("://", 1)[1]
-    if ":" in url:  # scp-like git@host:owner/repo
-        url = url.split(":", 1)[1]
-    parts = [p for p in url.split("/") if p]
+        path = urlparse(url).path
+    elif ":" in url:  # scp-like git@host:owner/repo
+        path = url.split(":", 1)[1]
+    else:
+        path = url
+    parts = [p for p in path.split("/") if p]
     if len(parts) < 2:
         return "", ""
     repo = parts[-1]
@@ -226,6 +229,8 @@ def _classify_fetch(rc: int, err: str) -> str | None:
         if any(s in low for s in ("timed out", "timeout", "could not resolve",
                                   "connection", "network", "unreachable",
                                   "no route to host", "couldn't read",
+                                  "could not read username",
+                                  "terminal prompts disabled",
                                   "authentication", "permission denied (publickey)",
                                   "could not read from remote", "early eof",
                                   "the remote end hung up", "unable to access")):
@@ -371,18 +376,34 @@ def incoming_commits(repo: Path, upstream: str) -> list[str]:
                          timeout=_LOG_TIMEOUT)
     if rc != 0:
         return []
-    return [l for l in out.splitlines() if l.strip()]
+    return [line for line in out.splitlines() if line.strip()]
 
 
-def collect_incoming(nodes: list[RepoNode]) -> None:
+def collect_incoming(nodes: list[RepoNode], workers: int = 8) -> None:
     """Fill node.incoming for every repo that is behind its upstream.
 
     Only repos with something incoming are asked — verbose is an extra git
     call per *interesting* repo, not per repo in the tree.
     """
-    for n in nodes:
-        if n.upstream and (n.behind or 0) > 0 and not n.error:
-            n.incoming = incoming_commits(n.path, n.upstream)
+    targets = [
+        n for n in nodes
+        if n.upstream and (n.behind or 0) > 0 and not n.error
+    ]
+    if not targets:
+        return
+
+    def _do(n: RepoNode) -> None:
+        assert n.upstream is not None
+        n.incoming = incoming_commits(n.path, n.upstream)
+
+    if len(targets) == 1 or workers <= 1:
+        for n in targets:
+            _do(n)
+        return
+    n_workers = max(1, min(workers, len(targets)))
+    with ThreadPoolExecutor(max_workers=n_workers) as pool:
+        for _ in pool.map(_do, targets):
+            pass
 
 
 # ── status collection ────────────────────────────────────────────────────
@@ -540,20 +561,46 @@ def _entry_path(line: str) -> str:
     return _unquote(path)
 
 
+_C_ESCAPES = {
+    "a": b"\a",
+    "b": b"\b",
+    "f": b"\f",
+    "n": b"\n",
+    "r": b"\r",
+    "t": b"\t",
+    "v": b"\v",
+    '"': b'"',
+    "\\": b"\\",
+}
+
+
 def _unquote(s: str) -> str:
-    """Decode git's C-style quoting (`"a b\\t.txt"`) used for odd paths."""
+    """Decode git's C-style quoting (`"a b\\t.txt"`, `"caf\\303\\251.txt"`)."""
     if len(s) < 2 or not s.startswith('"') or not s.endswith('"'):
         return s
     body = s[1:-1]
-    out: list[str] = []
+    buf = bytearray()
     i = 0
-    while i < len(body):
+    n = len(body)
+    while i < n:
         c = body[i]
-        if c == "\\" and i + 1 < len(body):
+        if c == "\\" and i + 1 < n:
             nxt = body[i + 1]
-            out.append({"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}.get(nxt, nxt))
-            i += 2
+            if (
+                i + 3 < n
+                and "0" <= nxt <= "3"
+                and "0" <= body[i + 2] <= "7"
+                and "0" <= body[i + 3] <= "7"
+            ):
+                buf.append(int(body[i + 1 : i + 4], 8))
+                i += 4
+            elif nxt in _C_ESCAPES:
+                buf.extend(_C_ESCAPES[nxt])
+                i += 2
+            else:
+                buf.extend(nxt.encode("utf-8"))
+                i += 2
         else:
-            out.append(c)
+            buf.extend(c.encode("utf-8"))
             i += 1
-    return "".join(out)
+    return buf.decode("utf-8", errors="replace")

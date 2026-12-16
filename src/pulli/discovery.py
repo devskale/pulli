@@ -167,7 +167,11 @@ def _is_git_dir_inner(p: Path) -> bool:
         if not (p / required).exists():
             return False
     try:
-        return (p / "HEAD").read_text(errors="replace").startswith("ref:")
+        head = (p / "HEAD").read_text(errors="replace").strip()
+        if head.startswith("ref:"):
+            return True
+        # Detached HEAD in a bare repo stores a 40-char (SHA-1) or 64-char (SHA-256) hex oid.
+        return len(head) in (40, 64) and all(c in "0123456789abcdefABCDEF" for c in head)
     except OSError:
         return False
 
@@ -219,21 +223,18 @@ def _read_submodule_paths(repo_root: Path) -> list[str]:
                 if cur_path and (repo_root / cur_path / ".git").exists():
                     out.append(cur_path)
                 cur_path = None
-            elif s.startswith("path") and "=" in s:
-                cur_path = s.split("=", 1)[1].strip()
+            elif "=" in s:
+                key, val = s.split("=", 1)
+                if key.strip() == "path":
+                    val = val.strip()
+                    if len(val) >= 2 and val[0] == val[-1] == '"':
+                        val = val[1:-1]
+                    cur_path = val
         if cur_path and (repo_root / cur_path / ".git").exists():
             out.append(cur_path)
     except OSError:
         pass
     return out
-
-
-def _listdir(p: Path) -> list[str]:
-    """Directory entry names, case-insensitively sorted; [] when unreadable."""
-    try:
-        return sorted(os.listdir(p), key=str.lower)
-    except OSError:
-        return []
 
 
 def _entries(directory: Path) -> list[os.DirEntry]:
@@ -315,6 +316,9 @@ def discover(
     visited: set[Path] = {root}
     scan = _Scan()
 
+    if root_is_repo:
+        _add_submodules(root_node, root, display_base, 0, visited)
+
     # A root that is itself a repo gets the nested-checkout search, not a
     # full crawl of its source tree.
     root_cap = _INNER_SEARCH_DEPTH if root_is_repo else max_depth
@@ -331,7 +335,8 @@ def discover(
         inside_repo=root_is_repo,
     )
     if follow_symlinks:
-        _walk_links(root_node, root, display_base, max_depth, visited, scan)
+        _walk_links(root_node, root, display_base, max_depth, visited, scan,
+                    inside_repo=root_is_repo)
     root_node.missed = sorted(_display_rel(p, display_base) for p in scan.missed)
     root_node.missed_deep = sorted(_display_rel(p, display_base) for p in scan.missed_deep)
     return root_node
@@ -375,6 +380,7 @@ def _link_child(
         is_repo = _is_git_dir(target)
     except OSError:
         return None
+    is_bare = (not is_repo) and (name.endswith(".git") or target.name.endswith(".git")) and _is_bare_repo(target)
     child = RepoNode(
         path=target,
         link_path=display,
@@ -385,6 +391,7 @@ def _link_child(
         symlink_target=_readlink(link),
         is_repo=is_repo and not already,
         is_alias=already,
+        is_bare=is_bare and not already,
     )
     node.children.append(child)
     if is_repo and not already:
@@ -399,6 +406,8 @@ def _walk_links(
     max_depth: int,
     visited: set[Path],
     scan: _Scan,
+    *,
+    inside_repo: bool = False,
 ) -> None:
     """Second pass: expand symlinks in an already-walked tree.
 
@@ -421,24 +430,31 @@ def _walk_links(
         scan.missed.update(_repos_below(real_dir, display_dir))
         return
 
-    for name in _listdir(real_dir):
-        if name == ".git":
-            continue
+    for e in _entries(real_dir):
+        name = e.name
         link = real_dir / name
         try:
-            if not link.is_symlink():
-                # Not a link: still look *inside* for links (the .links/
-                # case) — but only one level of plain-dir descent, so a
-                # repo's src/ tree is not pointlessly scanned. The dir
-                # becomes a real node so links land under it, not under
-                # the repo root — unless the first walk already recorded
-                # it (a plain dir outside a repo, or one that leads to a
-                # nested repo): then the links join the existing node, or
-                # the tree shows the same directory twice.
-                if link.is_dir() and not _is_pruned(name):
-                    existing = next(
-                        (c for c in node.children if c.path == link), None
-                    )
+            is_sym = e.is_symlink()
+        except OSError:
+            continue
+        if not is_sym:
+            try:
+                is_dir = e.is_dir(follow_symlinks=False)
+            except OSError:
+                continue
+            if is_dir and not _is_pruned(name):
+                existing = next(
+                    (c for c in node.children if c.path == link), None
+                )
+                if existing is not None and not existing.is_repo and not existing.is_bare and not inside_repo:
+                    # A plain dir outside a repo already recorded by _walk:
+                    # keep walking it for symlinks up to max_depth.
+                    _walk_links(existing, link, display_dir / name,
+                                max_depth, visited, scan, inside_repo=False)
+                elif existing is None or not existing.is_bare:
+                    # Inside a repo (or a plain dir the first walk didn't
+                    # keep): check direct links and one level down (`.links/`)
+                    # without crawling the repo's whole source tree.
                     dir_node = existing if existing is not None else RepoNode(
                         path=link,
                         link_path=display_dir / name,
@@ -450,17 +466,15 @@ def _walk_links(
                                       max_depth, visited)
                     if existing is None and dir_node.children:
                         node.children.append(dir_node)
-                continue
-        except OSError:
             continue
 
         child = _link_child(node, link, name, display_dir / name, visited)
         # Expand a fresh link target in place — aliases are listed under
-        # their real name already, and expanding them would duplicate the
-        # subtree.
-        if child is not None and not child.is_alias:
+        # their real name already, and bare repos have no working tree.
+        if child is not None and not child.is_alias and not child.is_bare:
             _walk_links(child, child.path, display_dir / name,
-                        max_depth, visited, scan)
+                        max_depth, visited, scan,
+                        inside_repo=inside_repo or child.is_repo)
 
     node.children.sort(key=lambda c: c.name.lower())
 
@@ -476,16 +490,13 @@ def _record_direct_links(
     Terminal: never descends into plain dirs and never expands link
     targets — those are `_walk_links_plain`'s and `_walk_links`' jobs.
     """
-    for name in _listdir(real_dir):
-        if name == ".git":
-            continue
-        link = real_dir / name
+    for e in _entries(real_dir):
         try:
-            if not link.is_symlink():
+            if not e.is_symlink():
                 continue
         except OSError:
             continue
-        _link_child(node, link, name, display_dir / name, visited)
+        _link_child(node, real_dir / e.name, e.name, display_dir / e.name, visited)
     node.children.sort(key=lambda c: c.name.lower())
 
 
@@ -513,16 +524,16 @@ def _walk_links_plain(
     _record_direct_links(node, real_dir, display_dir, visited)
     if node.depth + 2 > max_depth:
         return
-    for name in _listdir(real_dir):
-        if name == ".git":
-            continue
+    for e in _entries(real_dir):
+        name = e.name
         d = real_dir / name
         try:
-            if d.is_symlink() or not d.is_dir() or _is_pruned(name):
+            if e.is_symlink() or not e.is_dir(follow_symlinks=False) or _is_pruned(name):
                 continue
         except OSError:
             continue
-        sub = RepoNode(
+        existing_sub = next((c for c in node.children if c.path == d), None)
+        sub = existing_sub if existing_sub is not None else RepoNode(
             path=d,
             link_path=display_dir / name,
             name=name,
@@ -530,7 +541,7 @@ def _walk_links_plain(
             parent=node,
         )
         _record_direct_links(sub, d, display_dir / name, visited)
-        if sub.children:
+        if existing_sub is None and sub.children:
             node.children.append(sub)
 
 

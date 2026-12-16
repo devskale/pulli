@@ -111,6 +111,20 @@ def _clip_ansi(s: str, width: int) -> str:
     return "".join(out)
 
 
+_COMMON_HOSTS = (
+    "https://github.com/",
+    "https://gitlab.com/",
+    "https://bitbucket.org/",
+    "http://github.com/",
+    "http://gitlab.com/",
+    "http://bitbucket.org/",
+    "ssh://github.com/",
+    "ssh://ssh.github.com:443/",
+    "ssh://gitlab.com/",
+    "ssh://bitbucket.org/",
+)
+
+
 def _shorten_url(url: str) -> str:
     """git@github.com:owner/repo.git -> owner/repo
 
@@ -119,25 +133,33 @@ def _shorten_url(url: str) -> str:
     """
     if not url:
         return ""
-    # Strip userinfo from scheme://user:pass@host/path
+    # Strip userinfo from scheme://user:pass@host/path — only from the
+    # authority (before the first '/'), never from '@' inside the path.
     if "://" in url:
         scheme, rest = url.split("://", 1)
-        if "@" in rest:
-            rest = rest.split("@", 1)[1]
-        url = f"{scheme}://{rest}"
-    elif url.startswith("git@"):
-        # git@host:owner/repo.git — scp-like; 'git' is a username, not a
-        # secret. Drop the git@host: prefix for display.
-        url = url.split(":", 1)[1] if ":" in url else url
-    elif "@" in url and ":" in url.split("@", 1)[0]:
-        # user:pass@host:path — strip creds
-        url = url.split("@", 1)[1]
+        authority, sep, path = rest.partition("/")
+        if "@" in authority:
+            authority = authority.rsplit("@", 1)[1]
+        url = f"{scheme}://{authority}{sep}{path}"
+    elif "@" in url and ":" in url:
+        # scp-like: git@host:owner/repo.git or user:pass@host:owner/repo.git
+        # or token@host:owner/repo.git. Strip userinfo up to the last '@'
+        # before the host:path separator.
+        host_and_path = url.rsplit("@", 1)[1]
+        if url.startswith("git@") and ":" in host_and_path:
+            url = host_and_path.split(":", 1)[1]
+        elif ":" in host_and_path:
+            host, path = host_and_path.split(":", 1)
+            if host in ("github.com", "gitlab.com", "bitbucket.org"):
+                url = path
+            else:
+                url = host_and_path
+        else:
+            url = host_and_path
     # For the common hosts, drop scheme+host so the display is just
     # `owner/repo` — the same compact form as a scp-style `git@host:owner/repo`
     # URL. A less common host keeps its name so the repo is identifiable.
-    for host in ("https://github.com/", "https://gitlab.com/",
-                 "https://bitbucket.org/", "http://github.com/",
-                 "http://gitlab.com/", "http://bitbucket.org/"):
+    for host in _COMMON_HOSTS:
         if url.startswith(host):
             url = url[len(host):]
             break
@@ -361,6 +383,35 @@ def render_flat(root: RepoNode, *, use_color: bool = True, repos=None,
     return "\n".join(lines)
 
 
+def can_stream(root: RepoNode, *, flat: bool, summary: bool, stream=None) -> bool:
+    """True when `LiveTree` can safely rewrite every row inside the viewport.
+
+    ANSI cursor-up clamps at the top of the visible terminal viewport and
+    cannot reach lines that scrolled off into scrollback. When the skeleton
+    would be taller than the terminal, fall back to the batch path (stderr
+    spinner + one clean print) instead of corrupting the top visible line.
+    """
+    stream = stream if stream is not None else sys.stdout
+    try:
+        if not stream.isatty():
+            return False
+    except (AttributeError, OSError):
+        return False
+    try:
+        height = shutil.get_terminal_size().lines
+    except (OSError, ValueError):
+        height = 24
+    if flat:
+        rows = sum(1 for _ in iter_repos(root))
+    else:
+        def _count(n: RepoNode) -> int:
+            return 1 + sum(_count(c) for c in n.children)
+        rows = _count(root)
+    if summary:
+        rows += 1
+    return 0 < rows < height
+
+
 class LiveTree:
     """Streams the tree to a terminal.
 
@@ -370,9 +421,9 @@ class LiveTree:
     it just appears incrementally instead of all at once after a multi-second
     fetch.
 
-    Only meaningful when the stream is a real terminal. Off a TTY it falls
-    back to printing the fully-rendered tree once, and `update()` becomes a
-    no-op, so it is safe to construct anywhere.
+    Only meaningful when the stream is a real terminal and the skeleton fits
+    within the viewport height (see `can_stream()`). Off a TTY `update()` is
+    a no-op so it is safe to construct anywhere.
     """
 
     def __init__(self, root: RepoNode, *, use_color: bool = True, stream=None,
@@ -391,9 +442,9 @@ class LiveTree:
 
         if not self._is_tty():
             # Not a real terminal: there is no in-place cursor control, so
-            # streaming is impossible. Print the skeleton (with `…`
-            # placeholders) once and leave update() inert. The CLI only uses
-            # LiveTree on a TTY, so this path is defensive.
+            # streaming is impossible. Print the skeleton once and leave
+            # update() inert. The CLI checks can_stream() before choosing
+            # LiveTree, so this path is defensive.
             self._active = False
         else:
             self._active = True
@@ -402,6 +453,8 @@ class LiveTree:
         self.lines = [_clip_ansi(line, self._width) for line in lines]
         self.repo_line = repo_line
         self._base = repo_base
+        self._total = len(repo_line)
+        self._done = 0
         self._print_skeleton()
         # Every line ended in a newline, so the cursor now sits one row
         # below the skeleton — that row, not `len(lines)`, is what the
@@ -409,10 +462,10 @@ class LiveTree:
         self._cursor = len(self.lines)
         if self._summary:
             # The summary prints its own placeholder right away ("N repos…")
-            # and is rewritten in place as statuses land — the eye has the
-            # answer's shape from the first frame on.
-            n = sum(1 for _ in iter_repos(root))
-            self.stream.write(self._C(f"{n} repos…", DIM) + "\n")
+            # and updates live as statuses land — the eye has the answer's
+            # shape from the first frame on.
+            word = "repo" if self._total == 1 else "repos"
+            self.stream.write(self._C(f"{self._total} {word}…", DIM) + "\n")
             self.stream.flush()
             self._cursor += 1
 
@@ -460,6 +513,11 @@ class LiveTree:
         text = _clip_ansi(self._row(node), self._width)
         with self._lock:
             self._rewrite(i, text)
+            if self._summary:
+                self._done += 1
+                word = "repo" if self._total == 1 else "repos"
+                prog = self._C(f"{self._total} {word} — {self._done}/{self._total}…", DIM)
+                self._rewrite(self._cursor - 1, _clip_ansi(prog, self._width))
 
     def finish(self, summary: str) -> None:
         """Replace the summary placeholder with the real line."""

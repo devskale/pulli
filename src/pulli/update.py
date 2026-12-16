@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import time
 import urllib.request
@@ -49,7 +50,11 @@ def _cache_file() -> Path:
 def _read_cache() -> dict | None:
     try:
         data = json.loads(_cache_file().read_text(encoding="utf-8"))
-        if isinstance(data, dict) and "latest" in data and "checked_at" in data:
+        if (
+            isinstance(data, dict)
+            and isinstance(data.get("latest"), str)
+            and isinstance(data.get("checked_at"), (int, float))
+        ):
             return data
     except (OSError, ValueError):
         pass
@@ -83,31 +88,65 @@ def _fetch_latest() -> str | None:
         return None
 
 
+_PEP440_RE = re.compile(
+    r"""^\s*v?
+    (?:(?P<epoch>\d+)!)?
+    (?P<release>\d+(?:\.\d+)*)
+    (?:[-_.]?(?P<pre_l>a|alpha|b|beta|c|rc)[-_.]?(?P<pre_n>\d+)?)?
+    (?:[-_.]?(?:post|rev|r)[-_.]?(?P<post_n>\d+))?
+    (?P<dev>[-_.]?dev[-_.]?(?P<dev_n>\d+)?)?
+    (?:\+.*)?\s*$""",
+    re.VERBOSE | re.IGNORECASE,
+)
+
+_PRE_ORDER = {"a": 0, "alpha": 0, "b": 1, "beta": 1, "c": 2, "rc": 2}
+
+
+def _version_key(v: str) -> tuple | None:
+    """PEP 440 sort key without external dependencies.
+
+    Ordering for a given release N:
+      N.devM < N{a|b|rc}M.devK < N{a|b|rc}M < N < N.postM
+    Trailing zeros in the release tuple are stripped so 1.2 == 1.2.0.
+    """
+    m = _PEP440_RE.match(v)
+    if not m:
+        return None
+    epoch = int(m.group("epoch") or 0)
+    release = [int(x) for x in m.group("release").split(".")]
+    while len(release) > 1 and release[-1] == 0:
+        release.pop()
+
+    pre_l = m.group("pre_l")
+    post_n = m.group("post_n")
+    dev_n = int(m.group("dev_n") or 0) if m.group("dev") else None
+
+    if pre_l is None and post_n is None and dev_n is not None:
+        # Pure dev release (e.g. 0.2.4.dev1) sorts before any alpha/beta/rc/final.
+        pre = (-1, 0, 0)
+        post = (-1, 0)
+        dev = (0, dev_n)
+    else:
+        pre = (0, _PRE_ORDER[pre_l.lower()], int(m.group("pre_n") or 0)) if pre_l else (1, 0, 0)
+        post = (1, int(post_n)) if post_n is not None else (0, 0)
+        dev = (0, dev_n) if dev_n is not None else (1, 0)
+
+    return (epoch, tuple(release), pre, post, dev)
+
+
 def _is_newer(latest: str | None) -> bool:
     """True when `latest` is a newer release than the running one.
 
-    Compared as numeric tuples of dot-separated parts, so 0.10 > 0.9 and
-    pre-release suffixes (0.2.4rc1) sort before their final.
+    Follows PEP 440 ordering so 0.10.0 > 0.9.0, 0.2.4rc1 < 0.2.4,
+    0.2.4rc1 > 0.2.3, 0.2.4.dev1 < 0.2.4, and 0.2.4.post1 > 0.2.4.
     """
     if not latest:
         return False
-
-    def key(v: str):
-        parts = []
-        for p in v.replace("-", ".").split("."):
-            # a numeric segment compares by number, a suffix (rc1, dev)
-            # sorts before the final release — approximate: (0, n) < (1, s)
-            if p.isdigit():
-                parts.append((1, int(p), ""))
-            else:
-                num = "".join(ch for ch in p if ch.isdigit())
-                parts.append((0, int(num) if num else 0, p))
-        return parts
-
-    try:
-        return key(latest) > key(__version__)
-    except (TypeError, ValueError):
-        return False
+    cur_k = _version_key(__version__)
+    lat_k = _version_key(latest)
+    if cur_k is not None and lat_k is not None:
+        return lat_k > cur_k
+    return False
 
 
 def _cached_latest() -> str | None:
@@ -129,7 +168,7 @@ def update_hint() -> str | None:
     if latest is None:
         latest = _refresh()
     if _is_newer(latest):
-        return f"pulli {latest} is available — update: uv tool upgrade pulli"
+        return f"pulli {latest} is available — run: pulli update"
     return None
 
 
