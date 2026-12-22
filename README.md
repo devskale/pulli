@@ -1,4 +1,19 @@
+<div align="center">
+
 # pulli
+
+**Discover git repositories under a directory, inspect their status, and fast-forward the ones behind upstream.**
+
+[![PyPI](https://img.shields.io/pypi/v/pulli?style=flat-square&logo=pypi&logoColor=white)](https://pypi.org/project/pulli/)
+[![Python](https://img.shields.io/pypi/pyversions/pulli?style=flat-square&logo=python&logoColor=white)](https://pypi.org/project/pulli/)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![Install with uvx](https://img.shields.io/badge/run-uvx_pulli-7c3aed?style=flat-square)](#once-without-installing-uvx)
+
+[Install](#install) · [Usage](#usage)
+
+</div>
+
+---
 
 Discover git repositories under a directory, show their status, and
 fast-forward the ones that are behind upstream.
