@@ -2033,3 +2033,191 @@ def test_completion_scripts_and_dynamic_completer(lab, monkeypatch, capsys):
         script = capsys.readouterr().out
         assert "pulli _complete" in script
         assert "pcd" in script
+
+
+# ── targeting, config edits, clone identity, worktrees ───────────────────
+
+
+def _behind(lab, *names: str) -> dict[str, Path]:
+    repos = {}
+    for name in names:
+        (lab.root / name).parent.mkdir(parents=True, exist_ok=True)
+        repos[name] = lab.clone(name)
+    lab.advance_upstream()
+    return repos
+
+
+def test_pull_by_exact_name_leaves_fuzzy_matches_alone(lab, monkeypatch, capsys):
+    """`pulli pull pi` used to pull every repo with a p…i in its path."""
+    repos = _behind(lab, "clones/pi", "clones/pip-tools", "private-infra")
+    monkeypatch.setenv("PULLI_ROOT", str(lab.root))
+    assert cli.main(["pull", "pi"]) == 0
+    assert (repos["clones/pi"] / "b.md").exists()
+    assert not (repos["clones/pip-tools"] / "b.md").exists()
+    assert not (repos["private-infra"] / "b.md").exists()
+
+
+def test_pull_by_ambiguous_name_is_refused(lab, monkeypatch, capsys):
+    repos = _behind(lab, "clones/pip-tools", "private-infra", "x/same", "y/same")
+    monkeypatch.setenv("PULLI_ROOT", str(lab.root))
+    for name in ("pi", "same"):  # several fuzzy hits; several exact ones
+        for extra in ([], ["--json"]):
+            assert cli.main(["pull", name, *extra]) == 2
+            captured = capsys.readouterr()
+            assert "matches 2 repos" in captured.err
+            assert captured.out == ""
+    assert not any((r / "b.md").exists() for r in repos.values())
+
+
+def test_pull_by_unique_fuzzy_name_and_match_filter(lab, monkeypatch, capsys):
+    repos = _behind(lab, "clones/pip-tools", "clones/pip-extra", "clones/other")
+    monkeypatch.setenv("PULLI_ROOT", str(lab.root))
+    assert cli.main(["pull", "othr"]) == 0
+    assert (repos["clones/other"] / "b.md").exists()
+    assert not (repos["clones/pip-tools"] / "b.md").exists()
+    # --match stays a filter: it pulls all it matches.
+    assert cli.main(["pull", "--match", "pip"]) == 0
+    assert (repos["clones/pip-tools"] / "b.md").exists()
+    assert (repos["clones/pip-extra"] / "b.md").exists()
+
+
+def test_exact_name_in_later_root_beats_fuzzy_hit_in_first(lab, monkeypatch, capsys):
+    repos = _behind(lab, "code/hyper-editor", "ext/team/hed")
+    monkeypatch.setenv("PULLI_ROOT", str(lab.root / "code"))
+    monkeypatch.setenv("PULLI_CLONES_DIR", str(lab.root / "ext"))
+    assert cli.main(["--no-fetch", "hed"]) == 0
+    assert "team/hed" in capsys.readouterr().out
+    assert cli.main(["pull", "--json", "hed"]) == 0
+    rows = [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+    assert [r["path"] for r in rows if "path" in r] == ["team/hed"]
+    assert cli.main(["pull", "hed"]) == 0
+    assert (repos["ext/team/hed"] / "b.md").exists()
+    assert not (repos["code/hyper-editor"] / "b.md").exists()
+
+
+@pytest.mark.parametrize("content", [b'root = "/x"\nworkers = = 3\n', b'root = "\xff"\n'])
+def test_config_edit_refuses_an_unparsable_file(content, capsys):
+    """A syntax error used to read as an empty file — and wipe it."""
+    from pulli import config
+
+    path = config.config_path()
+    path.write_bytes(content)
+    for argv in (["set", "max_depth", "3"], ["unset", "root"]):
+        assert cli.main(["config", *argv]) == 2
+        assert "cannot edit" in capsys.readouterr().err
+        assert path.read_bytes() == content
+
+
+def test_config_set_and_unset_keep_everything_else(capsys):
+    from pulli import config
+
+    path = config.config_path()
+    before = (
+        '# my notes\nroot = "/a#b"  # work\nmystery = [1, 2]\n\n'
+        '[scan]\n# deep\nmax_depth = 4\nworkers = 2\n'
+    )
+    path.write_text(before)
+    assert cli.main(["config", "set", "root", "/new"]) == 0
+    assert path.read_text() == before.replace("/a#b", "/new")
+    # A new key goes above the first table, where it is still top-level.
+    assert cli.main(["config", "set", "timeout", "5"]) == 0
+    assert config.resolve_settings()["timeout"].value == 5
+    assert cli.main(["config", "unset", "timeout"]) == 0
+    assert path.read_text() == before.replace("/a#b", "/new")
+    # A sectioned spelling is unset too.
+    assert cli.main(["config", "unset", "max_depth"]) == 0
+    assert config.resolve_settings()["max_depth"].origin == "default"
+    assert "# deep" in path.read_text() and "workers = 2" in path.read_text()
+
+
+def test_config_set_keeps_the_init_template(capsys):
+    from pulli import config
+
+    assert cli.main(["config", "init"]) == 0
+    template = config.config_path().read_text()
+    assert cli.main(["config", "set", "max_depth", "3"]) == 0
+    text = config.config_path().read_text()
+    assert "# max_depth = 2\nmax_depth = 3\n" in text
+    assert cli.main(["config", "unset", "max_depth"]) == 0
+    assert config.config_path().read_text().split() == template.split()
+
+
+def test_config_set_refuses_what_it_cannot_edit_safely(capsys):
+    from pulli import config
+
+    path = config.config_path()
+    before = 'root = """\n/multi"""\n'
+    path.write_text(before)
+    assert cli.main(["config", "set", "root", "/new"]) == 2
+    assert path.read_text() == before
+    assert cli.main(["config", "set", "timeout", "nan"]) == 2
+
+
+def test_clone_refuses_a_different_repo_of_the_same_name(tmp_path, monkeypatch, capsys):
+    """`clone o2/repo --link` used to link o1's checkout and exit 0."""
+    for owner in ("o1", "o2"):
+        d = tmp_path / owner / "repo"
+        d.mkdir(parents=True)
+        _git(d, "init", "-q", ".")
+        _git(d, "commit", "-q", "--allow-empty", "-m", owner)
+    monkeypatch.setenv("PULLI_CLONES_DIR", str(tmp_path / "clones"))
+    project = tmp_path / "project"
+    assert cli.main(["clone", str(tmp_path / "o1/repo")]) == 0
+    capsys.readouterr()
+    for extra in ([], ["--dry-run"]):
+        assert cli.main(["clone", str(tmp_path / "o2/repo"), "--link", str(project), *extra]) == 1
+        assert "different repo" in capsys.readouterr().err
+    assert not project.exists()
+    assert cli.main(["clone", str(tmp_path / "o2/repo"), "repo2", "--link", str(project)]) == 0
+    assert _git(project / ".links/repo2", "log", "--format=%s") == "o2"
+
+
+def test_same_repo_across_url_spellings():
+    from pulli.clone import _same_repo
+
+    https = "https://github.com/Owner/Repo.git"
+    for other in (
+        "git@github.com:owner/repo", "ssh://git@github.com/owner/repo.git",
+        "ssh://git@ssh.github.com:443/owner/repo.git",
+        "https://user:tok@github.com/owner/repo/", "git@gh-work:owner/repo.git",
+    ):
+        assert _same_repo(https, other), other
+    for other in ("https://github.com/other/repo", "https://gitlab.com/owner/repo", "/owner/repo"):
+        assert not _same_repo(https, other), other
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+def test_worktrees_of_one_repo_are_fetched_once(lab, monkeypatch, streaming):
+    """Parallel fetches of linked worktrees raced for the same ref locks and
+    the losers were reported offline."""
+    import pulli.status as status
+
+    main = lab.clone("wt/m")
+    for i in range(3):
+        _git(main, "worktree", "add", "-q", "--track", "-b", f"b{i}", f"../w{i}", "origin/main")
+    # A worktree tracking another remote still needs its own fetch.
+    _git(main, "remote", "add", "other", str(lab.bare))
+    _git(main, "fetch", "-q", "other")
+    _git(main, "worktree", "add", "-q", "--track", "-b", "o", "../w-other", "other/main")
+    lab.advance_upstream()
+
+    fetches = []
+    real = status.run_git
+
+    def counting(repo, *args, **kw):
+        if args[0] == "fetch":
+            fetches.append(repo.name)
+        return real(repo, *args, **kw)
+
+    monkeypatch.setattr(status, "run_git", counting)
+    tree = discover(lab.root / "wt")
+    set_rels(tree)
+    nodes = list(iter_repos(tree))
+    assert len(nodes) == 5
+    if streaming:
+        assert status.fetch_and_status(nodes, quiet=True) == []
+    else:
+        assert fetch_all(nodes, quiet=True) == []
+        collect_status(tree)
+    assert [n.behind for n in nodes] == [1] * 5
+    assert len(fetches) == 2

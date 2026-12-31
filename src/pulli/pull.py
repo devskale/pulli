@@ -79,12 +79,16 @@ def pull(
     timeout: float = 10.0,
     workers: int = 8,
     match: str | None = None,
+    only: Path | None = None,
 ) -> int:
     """Pull every repo under `root` that is behind upstream.
 
     Fetches all repos first (unless `fetch=False`), so the behind/ahead
     decision is based on the current remote state rather than stale local
     refs. Then each pullable repo is fast-forwarded to its tracking ref.
+
+    `match` is a fuzzy filter over all repos; `only` is the real path of the
+    single repo to act on.
 
     Returns 0 when nothing needs a human, 1 on a broken repo or a failed
     fast-forward. Being offline is not a failure.
@@ -104,6 +108,8 @@ def pull(
     # Display paths are relative to what the user typed, not the resolved
     # path, so a root reached through a symlink still reads naturally.
     repos = list(iter_repos(tree))  # bare repos excluded
+    if only:
+        repos = [n for n in repos if n.path == only]
     if match:
         repos = [n for n in repos if match_score(match, n.rel, n.name) is not None]
         if not repos:
@@ -121,7 +127,7 @@ def pull(
     if fetch:
         fetch_all(repos, quiet=True, use_color=use_color, timeout=timeout,
                   workers=workers)
-    if match:
+    if match or only:
         from .status import _collect_one
         for n in repos:
             _collect_one(n)
