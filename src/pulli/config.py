@@ -191,7 +191,10 @@ def parse_value(key: str, raw: Any) -> Any:
     if spec.kind == "int":
         if isinstance(raw, bool):
             raise ValueError(f"{key} must be an integer")
-        n = int(raw)
+        try:
+            n = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"{key} must be an integer") from None
         if key == "max_depth" and n < 0:
             raise ValueError("max_depth must be >= 0")
         if key == "workers" and n < 1:
@@ -201,7 +204,10 @@ def parse_value(key: str, raw: Any) -> Any:
     if spec.kind == "float":
         if isinstance(raw, bool):
             raise ValueError(f"{key} must be a number")
-        x = float(raw)
+        try:
+            x = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError(f"{key} must be a number") from None
         if not math.isfinite(x) or x <= 0:
             raise ValueError("timeout must be a finite number > 0")
         return x
@@ -232,7 +238,7 @@ def _read_toml_file(path: Path | None) -> dict[str, Any]:
         return {}
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, tomllib.TOMLDecodeError):
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
         return {}
     if not isinstance(raw, dict):
         return {}

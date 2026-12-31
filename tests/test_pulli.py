@@ -2221,3 +2221,50 @@ def test_worktrees_of_one_repo_are_fetched_once(lab, monkeypatch, streaming):
         collect_status(tree)
     assert [n.behind for n in nodes] == [1] * 5
     assert len(fetches) == 2
+
+
+@pytest.mark.parametrize("content", [
+    b"max_depth = []\n", b"max_depth = inf\n", b"workers = nan\n", b"timeout = {}\n",
+    b"timeout = [1]\n", b'root = "\xff"\n',
+])
+def test_invalid_config_values_fall_back_instead_of_crashing(content, lab, capsys):
+    from pulli import config
+
+    lab.clone("a")
+    config.config_path().write_bytes(content)
+    assert all(rs.origin == "default" for rs in config.resolve_settings().values())
+    assert cli.main(["config", "list"]) == 0
+    assert cli.main(["--no-fetch", str(lab.root)]) == 0
+
+
+def test_config_set_names_the_expected_type(capsys):
+    assert cli.main(["config", "set", "max_depth", "abc"]) == 2
+    assert "max_depth must be an integer" in capsys.readouterr().err
+    assert cli.main(["config", "set", "timeout", "abc"]) == 2
+    assert "timeout must be a number" in capsys.readouterr().err
+
+
+def test_display_url_keeps_logins_and_drops_secrets():
+    from pulli.clone import _display_url
+
+    for url, shown in (
+        ("https://u:SECRET@h.example/a/b", "https://h.example/a/b"),
+        ("https://SECRET@h.example/a/b", "https://h.example/a/b"),
+        ("ssh://git:SECRET@h.example:22/a/b", "ssh://h.example:22/a/b"),
+        ("ssh://git@h.example/a/b", "ssh://git@h.example/a/b"),
+        ("git@h.example:a/b.git", "git@h.example:a/b.git"),
+        ("https://h.example/a/b@v1", "https://h.example/a/b@v1"),
+        ("/local/a@b", "/local/a@b"),
+    ):
+        assert _display_url(url) == shown
+
+
+def test_clone_never_prints_credentials(tmp_path, capfd):
+    """Neither pulli's lines nor git's own error (port 1 refuses at once)."""
+    base = ["--into", str(tmp_path / "c")]
+    assert cli.main(["clone", "https://u:SECRET@127.0.0.1:1/a/b", "--dry-run", *base]) == 0
+    assert cli.main(["clone", "https://u:SECRET@127.0.0.1:1/a/b", *base]) == 1
+    assert cli.main(["clone", "https://u:SECRET@127.0.0.1:1/", *base]) == 2
+    captured = capfd.readouterr()
+    assert "127.0.0.1:1/a/b" in captured.out
+    assert "SECRET" not in captured.out + captured.err
