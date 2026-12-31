@@ -50,7 +50,7 @@ from .search import find_repos, looks_like_path, match_score
 from .state import RepoState, classify, needs_attention, sort_key
 from .status import _collect_one, collect_incoming, collect_status, fetch_all, fetch_and_status
 from .style import BOLD, DIM, RESET, Colorizer, should_color
-from .tree import LiveTree, _shorten_url, can_stream, render, render_flat, scan_notes
+from .tree import LiveTree, _shorten_url, can_stream, prune_tree, render, render_flat, scan_notes
 from .update import update_hint
 
 SUBCOMMANDS = ("tree", "pull", "find", "clone", "config", "completion", "update", "_complete")
@@ -459,6 +459,10 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(
         _inject_tree(list(sys.argv[1:] if argv is None else argv))
     )
+    if args.command in ("tree", "pull", "find", "clone") or (
+        args.command == "config" and args.action in ("list", "get")
+    ):
+        _warn_config()
     try:
         if args.command == "pull":
             return _run_pull(args)
@@ -488,6 +492,14 @@ def main(argv: list[str] | None = None) -> int:
         # not a traceback out of a thread pool.
         print("\npulli: interrupted", file=sys.stderr)
         return 130
+
+
+def _warn_config() -> None:
+    """Name config values that are ignored (stderr, so stdout stays data)."""
+    problems: list[str] = []
+    resolve_settings(problems=problems)
+    for problem in problems:
+        print(f"pulli: {problem}", file=sys.stderr)
 
 
 def _apply_config_defaults(args, resolved: dict) -> None:
@@ -1017,7 +1029,7 @@ def _run_tree(args) -> int:
                 _collect_one(r)
         else:
             collect_status(tree, workers=args.workers)
-        if flat:
+        if flat or filtered:
             shown = _filter_repos(repos, args)
             if verbose:
                 collect_incoming(shown, workers=args.workers)
@@ -1032,6 +1044,9 @@ def _run_tree(args) -> int:
                 else:
                     msg = f"No repos found under {args.link_root}"
                 print(msg)
+            elif not flat:
+                print(render(prune_tree(tree, shown), use_color=use_color,
+                             verbose=verbose))
             else:
                 print(render_flat(tree, use_color=use_color, repos=shown,
                                   verbose=verbose))

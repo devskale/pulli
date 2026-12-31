@@ -232,13 +232,19 @@ def parse_value(key: str, raw: Any) -> Any:
     raise ValueError(f"unsupported key {key!r}")
 
 
-def _read_toml_file(path: Path | None) -> dict[str, Any]:
-    """Read and validate canonical keys from a TOML file; {} when missing/invalid."""
+def _read_toml_file(path: Path | None, problems: list[str] | None = None) -> dict[str, Any]:
+    """Read and validate canonical keys from a TOML file; {} when missing/invalid.
+
+    What is ignored is described in `problems`, when given.
+    """
+    if problems is None:
+        problems = []
     if path is None or not path.is_file():
         return {}
     try:
         raw = tomllib.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        problems.append(f"ignoring config {path}: {e}")
         return {}
     if not isinstance(raw, dict):
         return {}
@@ -252,23 +258,32 @@ def _read_toml_file(path: Path | None) -> dict[str, Any]:
                 if canonical:
                     try:
                         out[canonical] = parse_value(canonical, val)
-                    except ValueError:
-                        pass
+                    except ValueError as e:
+                        problems.append(f"ignoring [{section}] {subkey} in {path}: {e}")
     for key, val in raw.items():
         if key in _SPECS:
             try:
                 out[key] = parse_value(key, val)
-            except ValueError:
-                pass
+            except ValueError as e:
+                problems.append(f"ignoring {key} in {path}: {e}")
     return out
 
 
-def resolve_settings(start: Path | None = None) -> dict[str, ResolvedSetting]:
-    """Resolve every canonical setting with full precedence and origin info."""
+def resolve_settings(
+    start: Path | None = None,
+    *,
+    problems: list[str] | None = None,
+) -> dict[str, ResolvedSetting]:
+    """Resolve every canonical setting with full precedence and origin info.
+
+    Invalid values are skipped, never fatal; pass `problems` to learn which.
+    """
+    if problems is None:
+        problems = []
     user_p = config_path()
     local_p = find_local_config(start)
-    user_data = _read_toml_file(user_p)
-    local_data = _read_toml_file(local_p)
+    user_data = _read_toml_file(user_p, problems)
+    local_data = _read_toml_file(local_p, problems)
 
     resolved: dict[str, ResolvedSetting] = {}
     for spec in SETTINGS:
@@ -292,8 +307,8 @@ def resolve_settings(start: Path | None = None) -> dict[str, ResolvedSetting]:
                 val = parse_value(spec.key, env_raw)
                 origin = "env"
                 source = spec.env
-            except ValueError:
-                pass
+            except ValueError as e:
+                problems.append(f"ignoring {spec.env}: {e}")
 
         resolved[spec.key] = ResolvedSetting(spec.key, val, origin, source)
     return resolved

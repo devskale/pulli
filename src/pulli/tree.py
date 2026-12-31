@@ -40,6 +40,7 @@ from __future__ import annotations
 import shutil
 import sys
 import threading
+from dataclasses import replace
 
 from .discovery import RepoNode, _INNER_SEARCH_DEPTH, iter_repos
 from .state import line_color, view
@@ -362,6 +363,28 @@ def _build_flat_lines(
             for c in n.incoming:
                 lines.append(indent + C(c, DIM))
     return lines, repo_line
+
+
+def prune_tree(root: RepoNode, repos) -> RepoNode:
+    """A copy of the tree holding only `repos` and the dirs leading to them.
+
+    A repo that is merely on the way to one is drawn as a plain directory:
+    it was filtered out, and may not even have been checked, so it must not
+    carry a status.
+    """
+    keep = {id(n) for n in repos}
+
+    def _copy(node: RepoNode) -> RepoNode | None:
+        children = [c for c in map(_copy, node.children) if c is not None]
+        if id(node) in keep:
+            return replace(node, children=children)
+        if children or node is root:
+            return replace(node, children=children, is_repo=False, is_submodule=False)
+        return None
+
+    pruned = _copy(root)
+    assert pruned is not None  # the root is always kept
+    return pruned
 
 
 def render(root: RepoNode, *, use_color: bool = True, verbose: bool = False) -> str:

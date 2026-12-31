@@ -58,7 +58,7 @@ repo, sorted by path — with no directory scaffolding and no `node_modules`/
 
 | flag | effect |
 | --- | --- |
-| `--tree` | show the full directory tree instead of the flat repo list |
+| `--tree` | show the full directory tree instead of the flat repo list; with a filter, only the matching repos and the dirs leading to them |
 | `--behind` | only the repos that need a pull |
 | `--attention` | only dirty / diverged / behind / broken repos — what needs you first |
 | `-m`, `--match Q` | only repos whose name or path matches `Q` (substring or fuzzy) |
@@ -144,6 +144,8 @@ pulli config unset root
 ```
 
 `set` and `unset` change only the one line and keep comments; a file with a syntax error is left untouched.
+
+Invalid values are ignored with a note on stderr; the next layer's value applies.
 
 ### `completion`
 

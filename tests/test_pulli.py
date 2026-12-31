@@ -2233,8 +2233,11 @@ def test_invalid_config_values_fall_back_instead_of_crashing(content, lab, capsy
     lab.clone("a")
     config.config_path().write_bytes(content)
     assert all(rs.origin == "default" for rs in config.resolve_settings().values())
-    assert cli.main(["config", "list"]) == 0
-    assert cli.main(["--no-fetch", str(lab.root)]) == 0
+    for argv in (["config", "list"], ["--no-fetch", "--json", str(lab.root)]):
+        assert cli.main(argv) == 0
+        captured = capsys.readouterr()
+        assert captured.err.count("pulli: ignoring") == 1  # said once, on stderr
+        assert "ignoring" not in captured.out
 
 
 def test_config_set_names_the_expected_type(capsys):
@@ -2268,3 +2271,47 @@ def test_clone_never_prints_credentials(tmp_path, capfd):
     captured = capfd.readouterr()
     assert "127.0.0.1:1/a/b" in captured.out
     assert "SECRET" not in captured.out + captured.err
+
+
+def test_config_warning_names_the_source(monkeypatch, capsys):
+    from pulli import config
+
+    config.config_path().write_text("workers = 0\n[scan]\nmax_depth = -1\n")
+    monkeypatch.setenv("PULLI_TIMEOUT", "soon")
+    assert cli.main(["config", "get", "workers"]) == 0
+    captured = capsys.readouterr()
+    assert captured.out.strip() == "8"
+    path = config.config_path()
+    assert f"ignoring workers in {path}: workers must be >= 1" in captured.err
+    assert f"ignoring [scan] max_depth in {path}" in captured.err
+    assert "ignoring PULLI_TIMEOUT: timeout must be a number" in captured.err
+    # Tab completion must stay silent.
+    assert cli.main(["_complete", "x"]) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_tree_shows_only_what_the_filter_kept(lab, capsys):
+    """`--tree -m aa` drew unchecked repos with a green "nothing to do" dot,
+    and `--tree --behind` ignored the filter."""
+    lab.clone("current")
+    (lab.root / "grp").mkdir()
+    lab.clone("grp/outer")
+    lab.clone("grp/outer/inner")
+    lab.advance_upstream()
+    _git(lab.root / "current", "pull", "-q")
+    # inner makes outer untracked-only; pull outer so only inner is behind.
+    _git(lab.root / "grp/outer", "pull", "-q")
+
+    for argv in (["-m", "inner"], ["--behind"]):
+        # `upstream` (the lab's own work repo) has no upstream: never behind.
+        assert cli.main(["--tree", "--max-depth", "4", *argv, str(lab.root)]) == 0
+        lines = capsys.readouterr().out.splitlines()[1:]
+        assert [x.split("── ")[1].split("  ")[0] for x in lines] == ["grp/", "outer/", "inner"]
+        assert "↓1" in lines[2]
+        assert "●" not in "".join(lines)
+
+    assert cli.main(["--tree", "--no-fetch", "--behind", str(lab.root / "current")]) == 0
+    assert "No repos behind" in capsys.readouterr().out
+    # Without a filter the tree stays complete.
+    assert cli.main(["--tree", "--no-fetch", str(lab.root)]) == 0
+    assert "current" in capsys.readouterr().out
