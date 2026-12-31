@@ -15,7 +15,9 @@ temp file + `os.replace`.
 """
 from __future__ import annotations
 
+import math
 import os
+import re
 import tempfile
 import tomllib
 from dataclasses import dataclass
@@ -200,8 +202,8 @@ def parse_value(key: str, raw: Any) -> Any:
         if isinstance(raw, bool):
             raise ValueError(f"{key} must be a number")
         x = float(raw)
-        if x <= 0:
-            raise ValueError("timeout must be > 0")
+        if not math.isfinite(x) or x <= 0:
+            raise ValueError("timeout must be a finite number > 0")
         return x
 
     if spec.kind == "bool":
@@ -297,19 +299,14 @@ def load_config(start: Path | None = None) -> dict[str, Any]:
     return {k: rs.value for k, rs in resolved.items()}
 
 
-def load_file_config(*, local: bool = False) -> tuple[dict[str, Any], Path]:
-    """Return raw validated entries from either the user or local config file."""
-    path = (find_local_config() or (Path.cwd() / LOCAL_CONFIG_NAME)) if local else config_path()
-    return _read_toml_file(path), path
-
-
 def _format_toml_value(val: Any) -> str:
     if isinstance(val, bool):
         return "true" if val else "false"
     if isinstance(val, int):
         return str(val)
     if isinstance(val, float):
-        return f"{val:g}"
+        short = f"{val:g}"
+        return short if float(short) == val else repr(val)
     escaped = str(val).replace("\\", "\\\\").replace('"', '\\"')
     return f'"{escaped}"'
 
@@ -368,14 +365,105 @@ def init_config(*, local: bool = False, force: bool = False) -> tuple[Path, bool
     return target, True
 
 
+def _load_strict(path: Path) -> tuple[str, dict[str, Any]]:
+    """`(text, parsed)` of a config file about to be edited.
+
+    Reading settings tolerates a broken file; writing must not — treating
+    it as empty would replace everything in it.
+    """
+    if not path.exists():
+        return "", {}
+    try:
+        text = path.read_text(encoding="utf-8")
+        return text, tomllib.loads(text)
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise ValueError(f"cannot edit {path}: {e} — fix it with `pulli config edit`") from e
+
+
+_TABLE_RE = re.compile(r"^\s*\[\s*([A-Za-z0-9_-]+)\s*\]\s*(?:#.*)?$")
+_ASSIGN_RE = re.compile(
+    r"""^(\s*([A-Za-z0-9_-]+)\s*=\s*)
+    (?:"(?:[^"\\]|\\.)*"|'[^']*'|[^#"'\s]+)
+    (\s*(?:\#.*)?)$""",
+    re.VERBOSE,
+)
+
+
+def _edit_toml(text: str, key: str, val: Any) -> str:
+    """Set top-level `key` to `val` (None removes it, sectioned aliases
+    included), leaving every other line — comments too — as it is."""
+    lines = text.splitlines()
+    out: list[str] = []
+    section = ""
+    done = val is None
+    top_end = template = None  # where a new top-level line may go
+    for line in lines:
+        if line.lstrip().startswith("["):
+            if top_end is None:
+                top_end = len(out)
+            m = _TABLE_RE.match(line)
+            section = m.group(1) if m else "?"
+        m = _ASSIGN_RE.match(line)
+        if m and not section and m.group(2) == key:
+            if val is None:
+                continue
+            line = f"{m.group(1)}{_format_toml_value(val)}{m.group(3)}"
+            done = True
+        elif m and val is None and _TABLE_ALIASES.get((section, m.group(2))) == key:
+            continue
+        out.append(line)
+        if not section and re.match(rf"\s*#\s*{key}\s*=", line):
+            template = len(out)  # right below the commented default
+    if not done:
+        at = template if template is not None else top_end if top_end is not None else len(out)
+        out.insert(at, f"{key} = {_format_toml_value(val)}")
+    return "\n".join(out) + "\n"
+
+
+def _without_key(data: dict[str, Any], key: str) -> dict[str, Any]:
+    """`data` minus `key` and its sectioned aliases."""
+    return {
+        k: {sk: sv for sk, sv in v.items() if _TABLE_ALIASES.get((k, sk)) != key}
+        if isinstance(v, dict) else v
+        for k, v in data.items() if k != key
+    }
+
+
+def _write_edit(path: Path, text: str, key: str, val: Any, expected: dict[str, Any]) -> None:
+    """Write an in-place edit, but only once it parses to exactly `expected`.
+
+    The line editor does not understand all of TOML (multi-line values,
+    dotted or quoted keys); anything it would get wrong is refused here.
+    """
+    new = _edit_toml(text, key, val)
+    try:
+        ok = tomllib.loads(new) == expected
+    except tomllib.TOMLDecodeError:
+        ok = False
+    if not ok:
+        raise ValueError(f"cannot safely change {key} in {path} — use `pulli config edit`")
+    _write_atomic(path, new)
+
+
+def _edit_target(local: bool) -> Path:
+    if local:
+        return find_local_config() or (Path.cwd() / LOCAL_CONFIG_NAME)
+    return config_path()
+
+
 def set_value(key: str, raw: Any, *, local: bool = False) -> tuple[Any, Path]:
-    """Validate, persist `key = raw`, and return `(parsed_value, path)`."""
+    """Validate, persist `key = raw`, and return `(parsed_value, path)`.
+
+    Edits the file in place. Raises ValueError, leaving the file untouched,
+    when it cannot be parsed.
+    """
     val = parse_value(key, raw)
-    data, path = load_file_config(local=local)
-    if local and not path.exists():
-        path = Path.cwd() / LOCAL_CONFIG_NAME
-    data[key] = val
-    return val, save_config(data, path=path)
+    path = _edit_target(local)
+    text, data = _load_strict(path)
+    if not text:
+        return val, save_config({key: val}, path=path)
+    _write_edit(path, text, key, val, {**data, key: val})
+    return val, path
 
 
 def unset_value(key: str, *, local: bool = False) -> tuple[bool, Path]:
@@ -383,12 +471,13 @@ def unset_value(key: str, *, local: bool = False) -> tuple[bool, Path]:
     if key not in _SPECS:
         known = ", ".join(VALID_KEYS)
         raise ValueError(f"unknown config key {key!r} (valid: {known})")
-    data, path = load_file_config(local=local)
-    removed = key in data
-    data.pop(key, None)
-    if removed:
-        save_config(data, path=path)
-    return removed, path
+    path = _edit_target(local)
+    text, data = _load_strict(path)
+    expected = _without_key(data, key)
+    if expected == data:
+        return False, path
+    _write_edit(path, text, key, None, expected)
+    return True, path
 
 
 def _expand_path(raw: str) -> Path:

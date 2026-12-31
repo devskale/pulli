@@ -16,8 +16,9 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .config import effective_clones_dir, resolve_settings
-from .status import git_env
+from .status import _git_one, _remote_url, _remotes, git_env
 from .style import BOLD, CYAN, DIM, GREEN, RED, YELLOW, Colorizer
+from .tree import _shorten_url
 
 # GitHub-style `owner/repo` shorthand (no scheme, no colon, no leading dot/slash).
 _SHORTHAND_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
@@ -52,6 +53,51 @@ def repo_name_from_url(url: str) -> str:
     if name.endswith(".git"):
         name = name[:-4]
     return name
+
+
+def _repo_identity(url: str) -> tuple[str, str]:
+    """`(host, path)` of a remote, equal across https/ssh/scp spellings.
+
+    Host is '' for local paths. Credentials, ports, `.git` and (for hosted
+    repos) case do not matter.
+    """
+    s = url.strip()
+    host = ""
+    if "://" in s:
+        parsed = urlparse(s)
+        host, path = (parsed.hostname or "").lower(), parsed.path
+    elif ":" in s.split("/", 1)[0]:  # scp-like [user@]host:owner/repo
+        head, path = s.split(":", 1)
+        host = head.rsplit("@", 1)[-1].lower()
+    else:
+        path = s
+    if host:
+        if host == "ssh.github.com":  # GitHub's ssh-over-443 endpoint
+            host = "github.com"
+        return host, path.strip("/").removesuffix(".git").lower()
+    local = os.path.realpath(os.path.expanduser(path))
+    return "", local.removesuffix("/.git").removesuffix(".git")
+
+
+def _same_repo(a: str, b: str) -> bool:
+    (host_a, path_a), (host_b, path_b) = _repo_identity(a), _repo_identity(b)
+    if path_a != path_b:
+        return False
+    # A dotless host is an ~/.ssh/config alias (`git@work:owner/repo`): its
+    # real host is unknown here, so owner/repo decides.
+    return host_a == host_b or bool(
+        host_a and host_b and ("." not in host_a or "." not in host_b)
+    )
+
+
+def _is_checkout_of(dest: Path, url: str) -> bool:
+    """True when a remote of the checkout at `dest` is the repo at `url`."""
+    known = list(_remotes(dest).values())
+    # `git remote -v` applies url.<base>.insteadOf; compare the raw
+    # spelling too, since `url` has not been rewritten.
+    raw = _git_one(dest, "config", "--get-regexp", r"^remote\..*\.url$")
+    known += [line.split(" ", 1)[1] for line in raw.splitlines() if " " in line]
+    return any(_same_repo(url, k) for k in known)
 
 
 def _create_link(
@@ -109,8 +155,9 @@ def clone_repo(
 ) -> int:
     """Clone `spec` into the configured clones dir (default ~/code/clones).
 
-    If the destination already exists as a git repo, leaves it intact (and
-    still creates the `.links/` symlink when `--link` is passed).
+    If the destination is already a checkout of the same repo, leaves it
+    intact (and still creates the `.links/` symlink when `--link` is
+    passed). A checkout of a *different* repo is an error, never linked.
     """
     C = Colorizer(use_color)
     resolved = resolve_settings()
@@ -127,6 +174,14 @@ def clone_repo(
 
     if dest.exists():
         if (dest / ".git").exists():
+            if not _is_checkout_of(dest, url):
+                existing = _shorten_url(_remote_url(_remotes(dest))) or "no remote"
+                print(
+                    f"pulli: {dest} is a different repo ({existing}) — nothing cloned or linked.\n"
+                    f"Pick another folder name: pulli clone <repo> <name>",
+                    file=sys.stderr,
+                )
+                return 1
             print(f"  {C('●', GREEN)} already cloned: {dest}")
         else:
             print(

@@ -21,6 +21,7 @@ import os
 import subprocess
 import sys
 import threading
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from urllib.parse import urlparse
@@ -243,6 +244,66 @@ def _classify_fetch(rc: int, err: str) -> str | None:
     return err.splitlines()[0] if err else f"fetch failed (exit {rc})"
 
 
+def _common_git_dir(repo: Path) -> Path:
+    """The git dir that holds `repo`'s refs — shared by linked worktrees.
+
+    Plain file reads, no subprocess: a linked worktree's `.git` file names
+    its private git dir, whose `commondir` file names the shared one.
+    """
+    dot_git = repo / ".git"
+    try:
+        if dot_git.is_dir():
+            return dot_git.resolve()
+        text = dot_git.read_text(encoding="utf-8", errors="surrogateescape")
+        git_dir = repo / text.removeprefix("gitdir:").strip()
+        common = git_dir / "commondir"
+        if common.is_file():
+            git_dir /= common.read_text(encoding="utf-8", errors="surrogateescape").strip()
+        return git_dir.resolve()
+    except (OSError, RuntimeError, ValueError):
+        return dot_git
+
+
+class _Fetcher:
+    """Fetch repos, once per set of worktrees sharing a git dir and remote.
+
+    Linked worktrees share their tracking refs. Fetching them in parallel
+    makes the processes race for the same ref locks, and the losers fail
+    with "cannot lock ref" — reported as offline on a healthy remote. So a
+    shared git dir is fetched by one thread at a time, and the others reuse
+    its result.
+    """
+
+    def __init__(self, nodes: list[RepoNode], *, timeout: float, env: dict[str, str]) -> None:
+        self._timeout = timeout
+        self._env = env
+        self._dirs = {id(n): _common_git_dir(n.path) for n in nodes}
+        self._shared = Counter(self._dirs.values())
+        self._locks = {d: threading.Lock() for d in self._shared}
+        self._results: dict[tuple[Path, str], str | None] = {}
+
+    def fetch(self, node: RepoNode) -> str | None:
+        """None on success, else the short reason (see `_classify_fetch`)."""
+        common = self._dirs[id(node)]
+        if self._shared[common] == 1:
+            return self._run(node)
+        # Worktrees may track different remotes; `git fetch` picks the
+        # current branch's, so only the same remote is the same fetch.
+        branch = _git_one(node.path, "symbolic-ref", "-q", "--short", "HEAD", env=self._env)
+        remote = _git_one(node.path, "config", "--get", f"branch.{branch}.remote",
+                          env=self._env) if branch else ""
+        key = (common, remote or "origin")
+        with self._locks[common]:
+            if key not in self._results:
+                self._results[key] = self._run(node)
+            return self._results[key]
+
+    def _run(self, node: RepoNode) -> str | None:
+        rc, _, err = run_git(node.path, "fetch", "--quiet", "--prune",
+                             timeout=self._timeout, env=self._env)
+        return _classify_fetch(rc, err)
+
+
 def fetch_all(
     nodes: list[RepoNode],
     *,
@@ -269,16 +330,14 @@ def fetch_all(
     candidates = [n for n in nodes if not n.error]
     failed: list[RepoNode] = []
     lock = threading.Lock()
-    env = git_env()
+    fetcher = _Fetcher(candidates, timeout=timeout, env=git_env())
 
     spinner = Spinner(f"Fetching remotes… 0/{len(candidates)}", use_color=use_color)
     done = 0
 
     def _do(node: RepoNode) -> None:
         nonlocal done
-        rc, _, err = run_git(node.path, "fetch", "--quiet", "--prune",
-                             timeout=timeout, env=env)
-        reason = _classify_fetch(rc, err)
+        reason = fetcher.fetch(node)
         if reason is not None:
             if not quiet:
                 print(f"  fetch failed: {node.rel} — {reason}", file=sys.stderr)
@@ -337,13 +396,11 @@ def fetch_and_status(
     candidates = [n for n in nodes if not n.error]
     failed: list[RepoNode] = []
     lock = threading.Lock()
-    env = git_env()
+    fetcher = _Fetcher(candidates if fetch else [], timeout=timeout, env=git_env())
 
     def _do(node: RepoNode) -> None:
         if fetch:
-            rc, _, err = run_git(node.path, "fetch", "--quiet", "--prune",
-                                 timeout=timeout, env=env)
-            reason = _classify_fetch(rc, err)
+            reason = fetcher.fetch(node)
             if reason is not None:
                 if not quiet:
                     print(f"  fetch failed: {node.rel} — {reason}", file=sys.stderr)

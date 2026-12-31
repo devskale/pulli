@@ -111,7 +111,7 @@ pulli find -1 --abs herdr     # print top match as an absolute path
 cd "$(pulli find --abs | fzf)"
 ```
 
-You can also pass a repo name directly to `pulli <name>` or `pulli pull <name>` from any directory once `root` or `clones_dir` is configured.
+You can also pass a repo name directly to `pulli <name>` or `pulli pull <name>` from any directory once `root` or `clones_dir` is configured. `pulli pull <name>` acts on exactly one repo: the one with that name, else the only fuzzy match. If several qualify it lists them and pulls nothing; `--match` pulls every match.
 
 ### `clone`
 
@@ -124,7 +124,7 @@ pulli clone owner/repo --link ~/proj   # ... and symlinks ~/proj/.links/repo
 pulli clone https://... --into ~/dir   # override destination folder
 ```
 
-If the repo is already cloned in `clones_dir`, `pulli clone` leaves it untouched and still creates the `.links/` symlink when `--link` is given.
+If the repo is already cloned in `clones_dir`, `pulli clone` leaves it untouched and still creates the `.links/` symlink when `--link` is given. If the folder holds a *different* repo, it stops with an error; pass another folder name.
 
 ### `config`
 
@@ -157,6 +157,8 @@ pulli config set --local max_depth 3   # persist workspace override in ./.pulli.
 pulli config get clones_dir --origin   # show effective value and where it came from
 pulli config unset root
 ```
+
+`set` and `unset` change only the one line and keep comments; a file with a syntax error is left untouched.
 
 ### `completion`
 

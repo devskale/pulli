@@ -44,7 +44,7 @@ from .config import (
     set_value,
     unset_value,
 )
-from .discovery import discover, iter_repos, set_rels
+from .discovery import RepoNode, discover, iter_repos, set_rels
 from .pull import pull
 from .search import find_repos, looks_like_path, match_score
 from .state import RepoState, classify, needs_attention, sort_key
@@ -505,6 +505,9 @@ def _apply_config_defaults(args, resolved: dict) -> None:
 def _resolve_target(args, resolved: dict) -> tuple[Path, str | None] | int:
     """Resolve `args.root` into `(resolved_root, match_query)` or an error code.
 
+    A repo *name* given to `pull` is a target, not a filter: it sets
+    `args.only` to the one repo it names, or is refused when ambiguous.
+
     Supports both paths (`pulli ~/code`, `pulli .`) and repo name queries
     (`pulli pull herdr`, `pulli caretcms`) against the configured search roots.
     """
@@ -538,17 +541,41 @@ def _resolve_target(args, resolved: dict) -> tuple[Path, str | None] | int:
             return _root_arg(args), match_q
 
     # Otherwise treat `raw` as a repo name/query against configured search roots.
+    # Every root is searched before deciding: a fuzzy hit in the first one
+    # must not shadow the exact name in the next.
+    query = f"{raw} {match_q}" if match_q else raw
+    hits: list[tuple[Path, RepoNode]] = []
+    seen: set[Path] = set()
     for base in roots:
-        hits = find_repos(
+        for node in find_repos(
             [base],
-            raw,
+            query,
             max_depth=args.max_depth,
             follow_symlinks=not args.no_symlinks,
-        )
-        if hits:
+        ):
+            if node.path not in seen:
+                seen.add(node.path)
+                hits.append((base, node))
+    if hits:
+        name = raw.strip().lower()
+        exact = [h for h in hits if name in (h[1].name.lower(), h[1].rel.lower())]
+        if args.command == "pull":
+            targets = exact or hits
+            if len(targets) > 1:
+                print(f"pulli: {raw!r} matches {len(targets)} repos — nothing pulled:",
+                      file=sys.stderr)
+                for _, node in targets:
+                    print(f"  {node.path}", file=sys.stderr)
+                print("Name one by its path, or use --match to pull all matches under a root.",
+                      file=sys.stderr)
+                return 2
+            base, node = targets[0]
+            args.only = node.path
             args.root = str(base)
-            query = f"{raw} {match_q}".strip() if match_q else raw
-            return _root_arg(args), query
+            return _root_arg(args), None
+        base, _ = min(exact or hits, key=lambda h: match_score(query, h[1].rel, h[1].name))
+        args.root = str(base)
+        return _root_arg(args), query
 
     searched = ", ".join(str(r) for r in roots)
     print(f"pulli: no repo matching {raw!r} under {searched}", file=sys.stderr)
@@ -1050,6 +1077,8 @@ def _run_pull(args) -> int:
     }
     if match_q:
         pull_kw["match"] = match_q
+    if only := getattr(args, "only", None):
+        pull_kw["only"] = only
     return pull(root, **pull_kw)
 
 
@@ -1096,10 +1125,13 @@ def _pull_json(root: Path, args, *, match: str | None = None) -> int:
         if not repos:
             print(f"pulli: no repo matching {match!r} under {args.link_root}", file=sys.stderr)
             return 2
+    only = getattr(args, "only", None)
+    if only:
+        repos = [n for n in repos if n.path == only]
     if not args.no_fetch:
         fetch_all(repos, quiet=True, use_color=False,
                   timeout=args.timeout, workers=args.workers)
-    if match:
+    if match or only:
         for n in repos:
             _collect_one(n)
     else:
