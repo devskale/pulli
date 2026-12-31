@@ -55,6 +55,22 @@ def repo_name_from_url(url: str) -> str:
     return name
 
 
+def _display_url(url: str) -> str:
+    """`url` without credentials, for messages.
+
+    A bare ssh login (`git@`) is not a secret and stays; over http even a
+    lone username may be a token.
+    """
+    scheme, sep, rest = url.partition("://")
+    if not sep:
+        scheme, rest = "", url
+    authority, slash, path = rest.partition("/")
+    userinfo, at, host = authority.rpartition("@")
+    if at and (":" in userinfo or scheme.lower() in ("http", "https")):
+        authority = host
+    return f"{scheme}{sep}{authority}{slash}{path}"
+
+
 def _repo_identity(url: str) -> tuple[str, str]:
     """`(host, path)` of a remote, equal across https/ssh/scp spellings.
 
@@ -166,7 +182,7 @@ def clone_repo(
     url = expand_repo_url(spec, protocol=protocol)
     repo_name = (name or repo_name_from_url(url)).strip()
     if not repo_name or "/" in repo_name or repo_name in (".", ".."):
-        print(f"pulli: could not determine a valid folder name from {spec!r}", file=sys.stderr)
+        print(f"pulli: could not determine a valid folder name from {_display_url(spec)!r}", file=sys.stderr)
         return 2
 
     clones_root = effective_clones_dir(into, resolved)
@@ -191,14 +207,14 @@ def clone_repo(
             return 1
     elif dry_run:
         print(C("Dry run — no clone performed.", BOLD))
-        print(f"  {C('↓', CYAN)} would clone {url} {C('→', DIM)} {dest}")
+        print(f"  {C('↓', CYAN)} would clone {_display_url(url)} {C('→', DIM)} {dest}")
     else:
         clones_root.mkdir(parents=True, exist_ok=True)
         cmd = ["git", "clone"]
         if depth is not None:
             cmd.extend(["--depth", str(depth)])
         cmd.extend([url, str(dest)])
-        print(f"  {C('↓', CYAN)} cloning {url} {C('→', DIM)} {dest}")
+        print(f"  {C('↓', CYAN)} cloning {_display_url(url)} {C('→', DIM)} {dest}")
         try:
             r = subprocess.run(cmd, env=git_env())
         except FileNotFoundError:
